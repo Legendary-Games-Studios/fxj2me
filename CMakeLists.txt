@@ -3,7 +3,10 @@ project(fxj2me C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-add_compile_options(-Wall -Wextra -O2)
+add_compile_options(-Wall -Wextra)
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    add_compile_options(-O2)
+endif()
 
 add_library(fxj2me_core STATIC
     src/core/inflate.c
