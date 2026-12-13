@@ -432,7 +432,7 @@ static uint32_t insn_len(const uint8_t *base, const uint8_t *p,
         hi = (int32_t)be_u4(base + q + 8);
         if (hi < lo)
             return 0;
-        return q + 12 + 4u * (uint32_t)(hi - lo + 1);
+        return q + 12 + 4u * (uint32_t)(hi - lo + 1) - off;
     }
     if (op == 0xab) {                             /* lookupswitch */
         uint32_t q = (off + 4u) & ~3u;
@@ -442,7 +442,7 @@ static uint32_t insn_len(const uint8_t *base, const uint8_t *p,
         n = (int32_t)be_u4(base + q + 4);
         if (n < 0)
             return 0;
-        return q + 8 + 8u * (uint32_t)n;
+        return q + 8 + 8u * (uint32_t)n - off;
     }
     return 1;
 }
