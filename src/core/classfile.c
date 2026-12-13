@@ -670,9 +670,8 @@ static uint32_t insn_len(const uint8_t *base, const uint8_t *p,
         hi = (int32_t)be_u4(base + q + 8);
         if (hi < lo)
             return 0;
-        /* q is the absolute offset of the default operand, so the length is
-         * measured from the opcode: a switch after offset 0 is not at once
-         * as long as its own operand offset. */
+        /* q is the absolute offset of the default operand, padding included,
+         * so the length must be measured from the opcode, not from q. */
         return q + 12 + 4u * (uint32_t)(hi - lo + 1) - off;
     }
     if (op == 0xab) {                             /* lookupswitch */
