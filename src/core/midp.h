@@ -33,6 +33,28 @@ int midp_start(vm *v, jthread *t, const midlet_info *info);
  * text; the MIDlet is marked finished). */
 int midp_poll(void);
 
+/* Platform half of a yield point. When a MIDlet thread runs a loop of its
+ * own, the launcher cannot poll the keypad or push frames from its own loop
+ * (the thread owns the C stack). The hook set here is called from inside
+ * Thread.sleep/yield and does one system tick: read keys, blit the frame,
+ * pace the loop. It returns a midp status; FX_ERR_ABORT unwinds the MIDlet. */
+typedef int (*midp_service_fn)(long ms);
+void midp_set_service(midp_service_fn fn);
+
+/* Yield point for the running MIDlet: service its pending repaint, then run
+ * the platform tick. `ms` is what the MIDlet asked to sleep (0 for yield, so
+ * the tick does not pace a caller that did not ask for pacing). */
+int midp_tick(long ms);
+
+/* Bumped every time the frame is repainted, so the platform can present only
+ * frames that changed instead of pushing the same image on every tick. */
+unsigned midp_frame_gen(void);
+
+/* Leave the MIDlet's own stack (the EXIT key while its thread runs): marks
+ * the app finished with `why` as the reason and returns FX_ERR_ABORT, which
+ * the interpreter turns into an unwind with no Java exception. */
+int midp_abort(const char *why);
+
 /* Deliver a key event to the current Canvas. */
 int midp_key(int code, int kind);
 

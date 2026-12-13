@@ -58,6 +58,8 @@ enum {
     FX_ERR_NOTFOUND = -4,  /* missing symbol / entry   */
     FX_ERR_UNIMPL  = -5,   /* not implemented (yet)    */
     FX_ERR_JAVA    = -6,   /* Java-level exception     */
+    FX_ERR_ABORT   = -7,   /* leave the MIDlet's stack (t->error
+                            * carries the text; no exception) */
 };
 
 #endif /* FXJ2ME_H */

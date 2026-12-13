@@ -67,21 +67,7 @@ int ams_class_dir(char *dst, size_t cap, const char *root, int id)
 /*--- small file helpers -------------------------------------------------*/
 
 /* Storage transfers can be short (Fugue moves data in OS-sized chunks), so
- * every read/write here is looped. */
-static int read_full(vfs_file *f, void *dst, long n)
-{
-    uint8_t *p = dst;
-    long got = 0;
-
-    while (got < n) {
-        long r = vfs_read(f, p + got, n - got);
-        if (r <= 0)
-            return -1;
-        got += r;
-    }
-    return 0;
-}
-
+ * every write here is looped. */
 static int write_full(vfs_file *f, const void *src, long n)
 {
     const uint8_t *p = src;
@@ -317,7 +303,6 @@ int ams_install(const char *jar_path, const char *jad_path, const char *root,
                 ams_suite *out, char *err, size_t errcap)
 {
     midlet_info *mf = NULL, *jd = NULL, *mg = NULL;
-    void *blob = NULL;
     jar j;
     uint32_t jsize = 0;
     int is_dir = 0, id, upgrade = 0, i;
@@ -348,24 +333,22 @@ int ams_install(const char *jar_path, const char *jad_path, const char *root,
 
     mf = malloc(sizeof *mf);
     mg = malloc(sizeof *mg);
-    blob = malloc(jsize);
-    if (!mf || !mg || !blob) {
+    if (!mf || !mg) {
         fail(err, errcap, "out of memory");
         goto cleanup;
     }
+    /* Read the jar where it is: only its central directory comes into RAM,
+     * so install size is bounded by storage, not by the heap. */
     {
-        vfs_file *f = vfs_open(jar_path, 0);
-        int r = f ? read_full(f, blob, (long)jsize) : -1;
-        if (f)
-            vfs_close(f);
-        if (r != 0) {
-            fail(err, errcap, "cannot read the jar");
+        int st = jar_open_path(&j, jar_path);
+        if (st != FX_OK) {
+            if (st == FX_ERR_NOSPACE && err && errcap)
+                snprintf(err, errcap, "no RAM for %d-entry index",
+                         j.nentries);
+            else
+                fail(err, errcap, "not a jar");
             goto cleanup;
         }
-    }
-    if (jar_open(&j, blob, jsize) != FX_OK) {
-        fail(err, errcap, "not a jar");
-        goto cleanup;
     }
     jar_open_done = 1;
 
@@ -479,10 +462,8 @@ int ams_install(const char *jar_path, const char *jad_path, const char *root,
         fail(err, errcap, "cannot create storage");
         goto cleanup;
     }
-    if (pkg_build(&j, dst) != 0) {
-        fail(err, errcap, "out of space");
-        goto cleanup;
-    }
+    if (pkg_build(&j, dst, err, errcap) != 0)
+        goto cleanup;                  /* pkg_build names what failed */
     /* Read the unpacked class back before declaring success: a bad write on
      * storage must fail the install, not surface later as an unreadable
      * class on launch. */
@@ -550,7 +531,6 @@ int ams_install(const char *jar_path, const char *jad_path, const char *root,
 cleanup:
     if (jar_open_done)
         jar_close(&j);
-    free(blob);
     free(mf);
     free(jd);
     free(mg);

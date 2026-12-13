@@ -120,52 +120,96 @@ static void fail_screen(const char *msg)
         ;
 }
 
-/* The stock OS heap is far smaller than the hardware's 512k of RAM, so the
- * Java heap size is discovered at boot: find the largest block malloc() can
- * still give us (2k-granular, 4k..384k). The final block is split between the
- * Java heap and class-load headroom — the class metadata vm_load_class
- * allocates for the MIDlet's own classes — without which the probe would
- * starve class loading.
+/* Largest block malloc() can give us, 2k-granular over 4k..384k.
  *
- * `class_reserve` is how much the caller knows its class loading can need; a
- * MIDlet's own classes cost ~16k on the stock OS (cp, bytecode, names, with
- * boot-library text shared from flash), while the self-test battery only
- * needs a couple of k. The reserve is at least a third of the block (big
- * arenas: objects are the bulk) but never more than half, so tiny arenas keep
- * the even split.
+ * One pass under-reports it. Measured on the device, within one run: the first
+ * probe saw a 32k block, and the same probe two launches later saw 44k — the
+ * only difference being that 16k and 30k blocks had been allocated and
+ * released in between. The OS heap's free list does not coalesce until
+ * something that large has been handed back, so the measurement is repeated
+ * until it stops growing, holding the whole block once per round to give the
+ * allocator that chance.
  *
  * Each probe is freed immediately: holding the candidate while probing larger
  * sizes halves the free space and makes the result depend on the search path
  * (that bug shrank the measured heap from 26k to 18k). */
+static size_t probe_best(void)
+{
+    size_t best = 0;
+    int round;
+
+    for (round = 0; round < 4; round++) {
+        size_t lo = 4 * 1024, hi = 384 * 1024, got = 0;
+        void *hold;
+
+        while (lo <= hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            void *t = malloc(mid);
+            if (t) {
+                free(t);            /* measure, don't hold */
+                got = mid;
+                lo = mid + 2048;
+            } else {
+                hi = mid - 2048;    /* mid >= lo >= 4k: no underflow */
+            }
+        }
+        if (got <= best)
+            break;
+        best = got;
+        hold = malloc(best);        /* let the free list coalesce, then retry */
+        if (hold)
+            free(hold);
+    }
+    return best;
+}
+
+/* Hand the objects `pct` percent of the largest block and leave the rest to
+ * class loading — the metadata vm_load_class allocates for the MIDlet's own
+ * classes. Clamped to 88 so the class mallocs always have somewhere to go.
+ *
+ * Asphalt measures the two needs as: ~41k of objects live at once (post-GC
+ * heap free with a 48k heap was 6.7k and still short of an 8k map), and ~10k
+ * of class metadata — at 8.7k of headroom, loading class c failed with 32k of
+ * the heap untouched. Both cannot fit the device's largest block, which is why
+ * the launcher tries the shares in turn rather than guessing one. */
+void *probe_share(size_t *out, unsigned pct)
+{
+    size_t best = probe_best(), want;
+    void *p = NULL;
+
+    *out = 0;
+    if (!best)
+        return NULL;
+    if (pct > 88)
+        pct = 88;
+    want = best * pct / 100;
+    if (want < 12 * 1024 && best > 16 * 1024)
+        want = 12 * 1024;           /* never hand out a thrashing heap */
+    p = malloc(want);
+    *out = p ? want : 0;
+    return p;
+}
+
+/* Take the heap as `keep` bytes short of the whole block: the last rung, where
+ * the objects get everything class loading does not measurably need. */
+void *probe_reserve(size_t *out, size_t keep)
+{
+    size_t best = probe_best(), want;
+    void *p;
+
+    *out = 0;
+    if (best <= keep + 12 * 1024)
+        return probe_share(out, 50);   /* nothing to give; stay balanced */
+    want = best - keep;
+    p = malloc(want);
+    *out = p ? want : 0;
+    return p;
+}
+
 void *probe_largest(size_t *out, size_t class_reserve)
 {
-    size_t lo = 4 * 1024, hi = 384 * 1024, best = 0;
-    void *p = NULL;
-    while (lo <= hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        void *t = malloc(mid);
-        if (t) {
-            free(t);            /* measure, don't hold */
-            best = mid;
-            lo = mid + 2048;
-        } else {
-            hi = mid - 2048;    /* mid >= lo >= 4k: no underflow */
-        }
-    }
-    if (best) {
-        size_t want, reserve = best / 3;
-        if (reserve < class_reserve)
-            reserve = class_reserve;
-        if (reserve > best / 2)
-            reserve = best / 2;         /* never starve the objects */
-        want = best - reserve;
-        if (want < 12 * 1024 && best > 16 * 1024)
-            want = 12 * 1024;       /* never hand out a thrashing heap */
-        p = malloc(want);
-        best = p ? want : 0;
-    }
-    *out = best;
-    return p;
+    (void)class_reserve;        /* kept for callers; the split is the share */
+    return probe_share(out, 50);
 }
 
 void selftest_run(void)

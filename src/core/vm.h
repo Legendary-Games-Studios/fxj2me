@@ -13,11 +13,14 @@
 #define VM_MAX_INTERN   64      /* interned string literals            */
 #define VM_ERRBUF       160
 
+/* Bytecode positions are body offsets, not pointers: a large body's bytes are
+ * paged through a window that moves while the method runs, and an offset stays
+ * valid (and survives recursion, where several frames share one window). */
 typedef struct jframe {
     jmethod *m;
     jclass *cls;            /* class declaring m (owns its cp/offsets)   */
-    const uint8_t *pc;
-    const uint8_t *caller_ipc;  /* caller's instruction start (unwind) */
+    uint32_t pc;            /* bytecode offset in m's body              */
+    uint32_t caller_ipc;    /* caller's instruction offset (unwind)     */
     jslot *locals;
     int sp_base;            /* operand-stack base index in the thread stack */
 } jframe;
@@ -47,12 +50,37 @@ typedef struct vm {
     jref interns[VM_MAX_INTERN];   /* string-literal intern table (roots) */
     int ninterns;
     jref tmp[2];            /* scratch GC roots for construction paths     */
+    /* Multi-step allocations (an array is built and then its children are
+     * allocated) keep the half-built object here: a child allocation can run
+     * the GC, and an unrooted parent is collected mid-construction. Stack
+     * discipline; VM_MAX_DIMS deep is enough for any multianewarray. */
+    jref alloc_roots[8];
+    int nalloc_roots;
 
     /* manifest attributes (MIDlet.getAppProperty), NUL-separated text */
     const char *attrs;
     int nattrs;
 
     char errbuf[VM_ERRBUF]; /* formatted fault text backing thread->error  */
+    char where[64];         /* "Class.method+pc" of the last raise, for reports */
+    char where_short[32];   /* the same place without the descriptor          */
+    int where_fresh;        /* where[] was written for the raise in flight    */
+    int where_stale;        /* where[] is the last site, not this raise's own  */
+    /* The first exception raised in this run, caught or not. A suite that
+     * swallows a load failure and later dies on what the failure left null
+     * shows only the second failure; this is the only record of the cause. */
+    char first_exc[24];     /* class name, last segment ("OutOfMemoryError")  */
+    char first_where[32];   /* "Class.method+pc", or "" when unknown           */
+    /* An OutOfMemoryError was raised at some point in this run, even if the
+     * MIDlet caught it. A suite that catches OOM and then fails for a
+     * different reason (a field the failed allocation should have filled) is
+     * still short of heap: the launcher retries those with a bigger heap. */
+    int oom_seen;
+    /* Allocations that came back empty: the heap ran dry at some point in
+     * this run, whatever the MIDlet did with the failure. Stronger than
+     * oom_seen, because a suite can turn a null allocation into an
+     * IOException or an NPE without ever raising the error itself. */
+    unsigned alloc_fail;
 } vm;
 
 /* boot may be NULL (core-level tests without a class library). */
@@ -77,8 +105,24 @@ int vm_call(vm *v, jthread *t, jclass *cls, const char *method,
             const char *desc, jref receiver, const jslot *args, jslot *ret);
 
 /* Raw heap allocation with zero-fill + GC retry (JREF_NULL on failure).
- * Used by natives that build objects outside the interpreter. */
+ * Used by natives that build objects outside the interpreter. A primitive
+ * array that cannot fit may be moved to the session swap file (swap.h);
+ * vm_alloc_noswap() is for buffers the caller must keep a pointer into. */
 jref vm_alloc(vm *v, size_t bytes, jclass *cls, uint32_t flags, uint32_t aux);
+jref vm_alloc_noswap(vm *v, size_t bytes, jclass *cls, uint32_t flags,
+                     uint32_t aux);
+
+/*--- array bodies ------------------------------------------------------
+ * Arrays may live in RAM or in the swap file. These are the only legal way to
+ * touch an array's bytes: heap_ptr() returns NULL for a swapped array. */
+
+/* Read/write `n` bytes at byte offset `off` of an array body. Returns n, or
+ * -1 on a range or I/O error. */
+long vm_arr_read(vm *v, jref arr, uint32_t off, void *dst, uint32_t n);
+long vm_arr_write(vm *v, jref arr, uint32_t off, const void *src, uint32_t n);
+
+/* Non-zero when the array's body is in the swap file (no pointer available). */
+int vm_arr_swapped(vm *v, jref arr);
 
 /* java/lang/Class mirror object for a class (cached in the jclass). */
 jref vm_class_mirror(vm *v, jclass *c);

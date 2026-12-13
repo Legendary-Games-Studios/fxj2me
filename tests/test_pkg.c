@@ -84,7 +84,7 @@ int main(int argc, char **argv)
         return 77;
     }
     check(jar_open(&j, blob, blen) == FX_OK, "jar opens");
-    check(pkg_build(&j, "/PKG") == 0, "package builds");
+    check(pkg_build(&j, "/PKG", NULL, 0) == 0, "package builds");
 
     /* every entry is its own file and round-trips byte for byte */
     for (i = 0; i < j.nentries; i++) {
@@ -141,6 +141,42 @@ int main(int argc, char **argv)
     check(pkg_extract("/PKG", "HelloMidlet.class", &(uint8_t *){0},
                       &(size_t){0}) != FX_OK,
           "removed entry is not found");
+
+    /* A jar with stored (uncompressed) entries exercises the streaming path:
+     * those entries go through a fixed window, never a full-size buffer. */
+    {
+        char tpath[512];
+        unsigned char *tb;
+        size_t tlen = 0;
+        jar tj;
+
+        snprintf(tpath, sizeof tpath, "%s/test.jar",
+                 argc > 1 ? argv[1] : "fixtures");
+        tb = read_host(tpath, &tlen);
+        check(tb != NULL, "stored-entry jar present");
+        if (tb) {
+            check(jar_open(&tj, tb, tlen) == FX_OK, "stored-entry jar opens");
+            check(vfs_mkdir("/PKG2") == 0, "second package dir");
+            check(pkg_build(&tj, "/PKG2", NULL, 0) == 0,
+                  "stored-entry jar packages");
+            check(pkg_size("/PKG2", "plain.txt") == 13,
+                  "stored entry unpacked");
+            {
+                char got[32];
+                long n = pkg_read("/PKG2", "plain.txt", got, sizeof got);
+                check(n == 13 && memcmp(got, "stored entry\n", 13) == 0,
+                      "stored entry content");
+            }
+            {
+                int si = jar_find(&tj, "Fib.class");
+                check(si >= 0 && pkg_size("/PKG2", "Fib.class") ==
+                                     (long)tj.entries[si].usize,
+                      "deflated entry unpacked");
+            }
+            jar_close(&tj);
+            free(tb);
+        }
+    }
 
     free(blob);
     jar_close(&j);

@@ -156,6 +156,23 @@ vfs_file *vfs_open(const char *path, int write)
     return vf;
 }
 
+vfs_file *vfs_open_rw(const char *path)
+{
+    vfs_file *vf;
+    char m[512];
+
+    map_path(m, sizeof m, path);
+    vf = malloc(sizeof *vf);
+    if (!vf)
+        return NULL;
+    vf->f = fopen(m, "w+b");
+    if (!vf->f) {
+        free(vf);
+        return NULL;
+    }
+    return vf;
+}
+
 long vfs_read(vfs_file *f, void *buf, long len)
 {
     size_t n;

@@ -15,6 +15,10 @@ struct jclass;
 #define JBLK_INUSE   0x1u
 #define JBLK_ARRAY   0x2u
 #define JBLK_REFELEM 0x4u   /* array elements are jrefs */
+#define JBLK_SWAP    0x20u  /* primitive array body lives in the swap file:
+                             * the payload is its 4-byte file offset, aux is
+                             * the element count and bits 8-15 the element
+                             * size (heap_ptr() refuses it; use vm_arr_*)  */
 #define JBLK_MARK    0x18u  /* mark colour, in flag bits 3-4 */
 #define JBLK_GRAY    (1u << 3)
 #define JBLK_BLACK   (2u << 3)
@@ -67,8 +71,12 @@ int heap_create(jheap *h, void *block, size_t size);
 jref heap_alloc(jheap *h, size_t bytes, struct jclass *cls,
                 uint32_t flags, uint32_t aux);
 
-/* Pointer to payload (NULL for JREF_NULL). */
+/* Pointer to payload (NULL for JREF_NULL, and NULL for an array whose body is
+ * in the swap file -- its payload is a file offset, not data). */
 void *heap_ptr(jheap *h, jref r);
+
+/* File offset backing a swapped array, or -1 when the array is in RAM. */
+long heap_swap_offset(jheap *h, jref r);
 
 /* Header of the block containing payload r. */
 jblk *heap_hdr(jheap *h, jref r);

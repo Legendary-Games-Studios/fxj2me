@@ -1,16 +1,61 @@
 /* fxj2me: .class file parser. Big-endian reading with strict bounds checks. */
 #include "classfile.h"
+#include "ocmem.h"
 #include "romclass.h"
+#include "vfs.h"
 #include <stdlib.h>
 #include <string.h>
 
+/* The parser reads through this cursor. In memory mode it walks a class file
+ * that is already resident; in stream mode (`in` set) it pulls the file in
+ * 512-byte blocks, so the class size never has to fit in RAM. Everything
+ * below reads through u1/u2/u4/skip, so only the two places that used to take
+ * a pointer into the file (pool text and the Code attribute) need a stream
+ * branch. */
 typedef struct cursor {
     const uint8_t *p, *end;
     bool bad;
+    class_in *in;             /* non-NULL: stream mode (p/end unused) */
+    uint8_t buf[512];
+    size_t bpos, blen;
+    uint32_t left;            /* stream: bytes still unread in the file */
+    uint32_t pos;             /* stream: absolute offset of the next byte */
 } cursor;
+
+static int strm_fill(cursor *c)
+{
+    size_t want, n;
+
+    if (c->left == 0) {
+        c->bad = true;
+        return -1;
+    }
+    want = c->left < sizeof c->buf ? c->left : sizeof c->buf;
+    n = c->in->read(c->in->ctx, c->buf, want);
+    if (n == 0 || n > want) {
+        c->bad = true;
+        return -1;
+    }
+    c->bpos = 0;
+    c->blen = n;
+    c->left -= (uint32_t)n;
+    return 0;
+}
+
+static uint8_t su1(cursor *c)
+{
+    if (c->bad)
+        return 0;
+    if (c->bpos == c->blen && strm_fill(c) != 0)
+        return 0;
+    c->pos++;
+    return c->buf[c->bpos++];
+}
 
 static uint8_t u1(cursor *c)
 {
+    if (c->in)
+        return su1(c);
     if (c->bad || c->p + 1 > c->end) { c->bad = true; return 0; }
     return *c->p++;
 }
@@ -18,6 +63,11 @@ static uint8_t u1(cursor *c)
 static uint16_t u2(cursor *c)
 {
     uint16_t v;
+    if (c->in) {
+        uint16_t hi = su1(c), lo;
+        lo = su1(c);
+        return (uint16_t)((hi << 8) | lo);
+    }
     if (c->bad || c->p + 2 > c->end) { c->bad = true; return 0; }
     v = (uint16_t)((c->p[0] << 8) | c->p[1]);
     c->p += 2;
@@ -27,6 +77,13 @@ static uint16_t u2(cursor *c)
 static uint32_t u4(cursor *c)
 {
     uint32_t v;
+    if (c->in) {
+        uint32_t a = su1(c), b, d, e;
+        b = su1(c);
+        d = su1(c);
+        e = su1(c);
+        return (a << 24) | (b << 16) | (d << 8) | e;
+    }
     if (c->bad || c->p + 4 > c->end) { c->bad = true; return 0; }
     v = ((uint32_t)c->p[0] << 24) | ((uint32_t)c->p[1] << 16) |
         ((uint32_t)c->p[2] << 8) | (uint32_t)c->p[3];
@@ -36,6 +93,22 @@ static uint32_t u4(cursor *c)
 
 static void skip(cursor *c, size_t n)
 {
+    if (c->in) {
+        while (n) {
+            size_t avail;
+            if (c->bad)
+                return;
+            if (c->bpos == c->blen && strm_fill(c) != 0)
+                return;
+            avail = c->blen - c->bpos;
+            if (avail > n)
+                avail = n;
+            c->bpos += avail;
+            c->pos += (uint32_t)avail;
+            n -= avail;
+        }
+        return;
+    }
     if (c->bad || c->p + n > c->end) { c->bad = true; return; }
     c->p += n;
 }
@@ -86,14 +159,69 @@ uint32_t desc_arg_slots(const char *desc, bool is_static)
     return slots;
 }
 
-static int parse_cp(cursor *c, jclass *cl)
+/* Streamed classes collect their pool text in one arena instead of one
+ * malloc per entry (233 of them cost ~5.5 KB of block overhead on a 40 KB
+ * machine, and the arena also drops the transient a packing pass needs).
+ * `off` remembers where each string landed, or STR_SHARED when the boot flash
+ * image already holds the text. */
+typedef struct strtab {
+    uint32_t *off;
+    char *arena;
+    uint32_t len, cap;
+} strtab;
+
+#define STR_SHARED 0xffffffffu
+
+static int strtab_append(strtab *t, const char *s, uint32_t n)
+{
+    if (t->len + n > t->cap) {
+        uint32_t cap = t->cap ? t->cap : 256;
+        char *p;
+
+        while (cap < t->len + n)
+            cap = cap + cap / 2 + 64;
+        p = meta_realloc(t->arena, cap);
+        if (!p)
+            return -1;
+        t->arena = p;
+        t->cap = cap;
+    }
+    memcpy(t->arena + t->len, s, n);
+    t->len += n;
+    return 0;
+}
+
+/* Turn the arena offsets into the pointer table the pool indexes. */
+static int finish_stream_strings(jclass *cl, strtab *tab)
+{
+    char **t;
+    int i;
+
+    for (i = 0; i < cl->nstrs; i++)
+        if (tab->off[i] != STR_SHARED)
+            cl->strs[i] = tab->arena + tab->off[i];
+    meta_free(tab->off);
+    tab->off = NULL;
+    /* class_free() drops the arena as one block for streamed classes */
+    cl->strblob = tab->arena;
+    if (cl->nstrs) {
+        t = meta_realloc(cl->strs, (size_t)cl->nstrs * sizeof *t);
+        if (t) {
+            cl->strs = t;
+            cl->strcap = cl->nstrs;
+        }
+    }
+    return FX_OK;
+}
+
+static int parse_cp(cursor *c, jclass *cl, strtab *tab)
 {
     int count = u2(c);
     int i;
 
     if (c->bad || count < 1)
         return FX_ERR_FORMAT;
-    cl->cp = calloc((size_t)count, sizeof(cp_entry));
+    cl->cp = meta_zalloc((size_t)count, sizeof(cp_entry));
     if (!cl->cp)
         return FX_ERR_NOSPACE;
     cl->cp_count = count;
@@ -105,26 +233,88 @@ static int parse_cp(cursor *c, jclass *cl)
         case CP_UTF8: {
             uint16_t len = u2(c);
             char *s;
-            if (c->bad || c->p + len > c->end)
+            if (c->bad)
+                return FX_ERR_FORMAT;
+            if (!c->in && c->p + len > c->end)
                 return FX_ERR_FORMAT;
             if (cl->nstrs == cl->strcap) {
                 int cap = cl->strcap ? cl->strcap * 2 : 32;
-                char **t = realloc(cl->strs, (size_t)cap * sizeof *t);
+                char **t = meta_realloc(cl->strs, (size_t)cap * sizeof *t);
                 if (!t)
                     return FX_ERR_NOSPACE;
                 cl->strs = t;
                 cl->strcap = cap;
+                if (tab) {
+                    uint32_t *o = realloc(tab->off,
+                                          (size_t)cap * sizeof *o);
+                    if (!o)
+                        return FX_ERR_NOSPACE;
+                    tab->off = o;
+                }
             }
-            s = malloc((size_t)len + 1);
+            if (tab) {
+                char small[128];
+                char *buf = small;
+                const char *hit;
+                int k;
+
+                if (len >= sizeof small) {
+                    buf = malloc((size_t)len + 1);
+                    if (!buf)
+                        return FX_ERR_NOSPACE;
+                }
+                for (k = 0; k < (int)len; k++)
+                    buf[k] = (char)u1(c);
+                if (c->bad) {
+                    if (buf != small)
+                        free(buf);
+                    return FX_ERR_FORMAT;
+                }
+                buf[len] = 0;
+                hit = rom_intern(buf);
+                if (hit) {
+                    /* boot-library text stays in flash */
+                    cl->strs[cl->nstrs] = (char *)(void *)hit;
+                    tab->off[cl->nstrs] = STR_SHARED;
+                } else {
+                    uint32_t at = tab->len;
+
+                    if (strtab_append(tab, buf, (uint32_t)len + 1) != 0) {
+                        if (buf != small)
+                            free(buf);
+                        return FX_ERR_NOSPACE;
+                    }
+                    cl->strs[cl->nstrs] = NULL;
+                    tab->off[cl->nstrs] = at;
+                }
+                if (buf != small)
+                    free(buf);
+                e->v = (uint32_t)cl->nstrs;
+                cl->nstrs++;
+                e->a = (uint8_t)(len & 0xff);
+                e->b = (uint8_t)(len >> 8);
+                break;
+            }
+            s = meta_alloc((size_t)len + 1);
             if (!s)
                 return FX_ERR_NOSPACE;
-            memcpy(s, c->p, len);
+            if (c->in) {
+                int k;
+                for (k = 0; k < (int)len; k++)
+                    s[k] = (char)u1(c);
+                if (c->bad) {
+                    free(s);
+                    return FX_ERR_FORMAT;
+                }
+            } else {
+                memcpy(s, c->p, len);
+                skip(c, len);
+            }
             s[len] = 0;
             e->v = (uint32_t)cl->nstrs;
             cl->strs[cl->nstrs++] = s;
             e->a = (uint8_t)(len & 0xff);
             e->b = (uint8_t)(len >> 8);
-            skip(c, len);
             break;
         }
         case CP_INTEGER:
@@ -184,11 +374,11 @@ static int split_statics(jclass *cl)
     if (ns == 0)
         return FX_OK;
 
-    sf = calloc((size_t)ns, sizeof(jfield));
-    inf = calloc((size_t)(ni ? ni : 1), sizeof(jfield));
+    sf = meta_zalloc((size_t)ns, sizeof(jfield));
+    inf = meta_zalloc((size_t)(ni ? ni : 1), sizeof(jfield));
     if (!sf || !inf) {
-        free(sf);
-        free(inf);
+        meta_free(sf);
+        meta_free(inf);
         return FX_ERR_NOSPACE;
     }
     ns = ni = 0;
@@ -198,7 +388,7 @@ static int split_statics(jclass *cl)
         else
             inf[ni++] = cl->fields[i];
     }
-    free(cl->fields);
+    meta_free(cl->fields);
     cl->fields = inf;
     cl->nfields = ni;
     cl->statics = sf;
@@ -214,7 +404,7 @@ static int parse_fields(cursor *c, jclass *cl)
     if (c->bad || count < 0)
         return FX_ERR_FORMAT;
     if (count) {
-        cl->fields = calloc((size_t)count, sizeof(jfield));
+        cl->fields = meta_zalloc((size_t)count, sizeof(jfield));
         if (!cl->fields)
             return FX_ERR_NOSPACE;
     }
@@ -256,7 +446,7 @@ static int parse_methods(cursor *c, jclass *cl)
     if (c->bad || count < 0)
         return FX_ERR_FORMAT;
     if (count) {
-        cl->methods = calloc((size_t)count, sizeof(jmethod));
+        cl->methods = meta_zalloc((size_t)count, sizeof(jmethod));
         if (!cl->methods)
             return FX_ERR_NOSPACE;
     }
@@ -282,16 +472,64 @@ static int parse_methods(cursor *c, jclass *cl)
         for (a = 0; a < nattr; a++) {
             uint16_t aname = u2(c);
             uint32_t alen = u4(c);
-            const uint8_t *astart = c->p;
+            const char *aname_s;
+            bool is_code;
 
-            if (c->bad || c->p + alen > c->end)
+            if (c->bad)
                 return FX_ERR_FORMAT;
+            aname_s = cp_utf8_dup(cl, aname, NULL);
+            is_code = aname_s && strcmp(aname_s, "Code") == 0;
+
+            if (c->in) {
+                /* Streamed class: keep the pool and the tables, leave the
+                 * bytecode where it is and remember its offset. */
+                uint32_t start = c->pos, used;
+
+                if (is_code) {
+                    int nx;
+
+                    m->max_stack = u2(c);
+                    m->max_locals = u2(c);
+                    m->code_len = u4(c);
+                    if (c->bad || m->code_len > alen)
+                        return FX_ERR_FORMAT;
+                    m->code_off = c->pos;
+                    skip(c, m->code_len);
+                    nx = u2(c);
+                    if (c->bad || nx < 0)
+                        return FX_ERR_FORMAT;
+                    m->exc_len = (uint16_t)nx;
+                    if (nx > 0) {
+                        uint8_t *ex = meta_alloc((size_t)nx * 8);
+                        int k;
+
+                        if (!ex)
+                            return FX_ERR_NOSPACE;
+                        for (k = 0; k < nx * 8; k++)
+                            ex[k] = u1(c);
+                        if (c->bad) {
+                            free(ex);
+                            return FX_ERR_FORMAT;
+                        }
+                        m->exc_table = ex;
+                    }
+                }
+                used = c->pos - start;
+                if (c->bad || used > alen)
+                    return FX_ERR_FORMAT;
+                skip(c, (size_t)(alen - used));
+                if (c->bad)
+                    return FX_ERR_FORMAT;
+                continue;
+            }
 
             {
-                const char *aname_s = cp_utf8_dup(cl, aname, NULL);
-                bool is_code = aname_s && strcmp(aname_s, "Code") == 0;
+                const uint8_t *astart = c->p;
+
+                if (c->p + alen > c->end)
+                    return FX_ERR_FORMAT;
                 if (is_code) {
-                    cursor cc = { c->p, c->p + alen, false };
+                    cursor cc = { .p = c->p, .end = c->p + alen };
                     int nx;
 
                     m->max_stack = u2(&cc);
@@ -309,8 +547,8 @@ static int parse_methods(cursor *c, jclass *cl)
                     skip(&cc, (size_t)nx * 8);
                     /* ignore remaining sub-attributes */
                 }
+                c->p = astart + alen;
             }
-            c->p = astart + alen;
         }
         if (c->bad)
             return FX_ERR_FORMAT;
@@ -432,7 +670,10 @@ static uint32_t insn_len(const uint8_t *base, const uint8_t *p,
         hi = (int32_t)be_u4(base + q + 8);
         if (hi < lo)
             return 0;
-        return q + 12 + 4u * (uint32_t)(hi - lo + 1);
+        /* q is the absolute offset of the default operand, so the length is
+         * measured from the opcode: a switch after offset 0 is not at once
+         * as long as its own operand offset. */
+        return q + 12 + 4u * (uint32_t)(hi - lo + 1) - off;
     }
     if (op == 0xab) {                             /* lookupswitch */
         uint32_t q = (off + 4u) & ~3u;
@@ -442,9 +683,22 @@ static uint32_t insn_len(const uint8_t *base, const uint8_t *p,
         n = (int32_t)be_u4(base + q + 4);
         if (n < 0)
             return 0;
-        return q + 8 + 8u * (uint32_t)n;
+        return q + 8 + 8u * (uint32_t)n - off;
     }
     return 1;
+}
+
+uint32_t class_insn_len(const uint8_t *code, uint32_t len, uint32_t off,
+                        uint32_t *cpw)
+{
+    uint32_t w = 0, n;
+
+    if (!code || !len || off >= len)
+        return 0;
+    n = insn_len(code, code + off, code + len, &w);
+    if (cpw)
+        *cpw = w;
+    return n;
 }
 
 /* Mark (used != NULL) or rewrite (remap != NULL) every pool reference in a
@@ -704,7 +958,7 @@ static int compact_strings(jclass *cl)
     }
     if (!total)
         total = 1;                  /* every string is shared: no blob */
-    blob = malloc(total);
+    blob = meta_alloc(total);
     if (!blob)
         return FX_ERR_NOSPACE;
     for (i = 0; i < cl->nstrs; i++) {
@@ -729,7 +983,7 @@ static int compact_strings(jclass *cl)
     /* the table only needs one entry per pool string; parse grew it by
      * doubling, which on a 4-byte-pointer target wastes ~1k per class */
     if (cl->nstrs) {
-        char **t = realloc(cl->strs, (size_t)cl->nstrs * sizeof *t);
+        char **t = meta_realloc(cl->strs, (size_t)cl->nstrs * sizeof *t);
         if (t) {
             cl->strs = t;
             cl->strcap = cl->nstrs;
@@ -777,14 +1031,18 @@ static int extract_code(jclass *cl)
     return FX_OK;
 }
 
-int class_parse(uint8_t *bytes, size_t len, jclass **out)
+/* Shared body of class_parse() and class_parse_stream(): `bytes` is the
+ * resident class file (owned through cl->bytes) or NULL when the cursor
+ * streams it from storage. */
+static int parse_class(cursor *c, uint8_t *bytes, size_t len, jclass **out)
 {
-    cursor c = { bytes, bytes + len, false };
     jclass *cl = calloc(1, sizeof *cl);
+    strtab tab;
     uint32_t magic;
     uint16_t this_idx, super_idx;
-    int niface, i, nattr;
+    int niface, i, nattr, st;
 
+    memset(&tab, 0, sizeof tab);
     *out = NULL;
     if (!cl) {
         free(bytes);
@@ -792,26 +1050,35 @@ int class_parse(uint8_t *bytes, size_t len, jclass **out)
     }
     cl->bytes = bytes;
     cl->nbytes = len;
+    cl->stored = c->in != NULL;
 
-    magic = u4(&c);
+    magic = u4(c);
     if (magic != 0xCAFEBABEu) {
         class_free(cl);
         return FX_ERR_FORMAT;
     }
-    u2(&c);                     /* minor */
-    u2(&c);                     /* major: accept 45..modern */
+    u2(c);                      /* minor */
+    u2(c);                      /* major: accept 45..modern */
 
-    {
-        int st = parse_cp(&c, cl);
+    st = parse_cp(c, cl, c->in ? &tab : NULL);
+    if (st != FX_OK) {
+        meta_free(tab.off);
+        meta_free(tab.arena);
+        class_free(cl);
+        return st;              /* keep "out of memory" distinct from format */
+    }
+    if (cl->stored) {
+        /* The pointer table is final before any name lookup happens. */
+        st = finish_stream_strings(cl, &tab);
         if (st != FX_OK) {
             class_free(cl);
-            return st;          /* keep "out of memory" distinct from format */
+            return st;
         }
     }
-    cl->access = u2(&c);
-    this_idx = u2(&c);
-    super_idx = u2(&c);
-    if (c.bad) {
+    cl->access = u2(c);
+    this_idx = u2(c);
+    super_idx = u2(c);
+    if (c->bad) {
         class_free(cl);
         return FX_ERR_FORMAT;
     }
@@ -837,45 +1104,68 @@ int class_parse(uint8_t *bytes, size_t len, jclass **out)
         strcpy(cl->super_name, n);
     }
 
-    niface = u2(&c);
-    if (c.bad || niface < 0) { class_free(cl); return FX_ERR_FORMAT; }
+    niface = u2(c);
+    if (c->bad || niface < 0) { class_free(cl); return FX_ERR_FORMAT; }
     for (i = 0; i < niface; i++)
-        u2(&c);
+        u2(c);
 
-    {
-        int st = parse_fields(&c, cl);
-        if (st == FX_OK)
-            st = parse_methods(&c, cl);
-        if (st != FX_OK) {
-            class_free(cl);
-            return st;          /* a failed allocation is not bad bytecode */
-        }
+    st = parse_fields(c, cl);
+    if (st == FX_OK)
+        st = parse_methods(c, cl);
+    if (st != FX_OK) {
+        class_free(cl);
+        return st;              /* a failed allocation is not bad bytecode */
     }
 
-    nattr = u2(&c);
-    if (c.bad || nattr < 0) { class_free(cl); return FX_ERR_FORMAT; }
+    nattr = u2(c);
+    if (c->bad || nattr < 0) { class_free(cl); return FX_ERR_FORMAT; }
     for (i = 0; i < nattr; i++) {
         uint32_t alen;
-        u2(&c);
-        alen = u4(&c);
-        skip(&c, alen);
+        u2(c);
+        alen = u4(c);
+        skip(c, alen);
     }
-    if (c.bad) { class_free(cl); return FX_ERR_FORMAT; }
+    if (c->bad) { class_free(cl); return FX_ERR_FORMAT; }
 
-    {
-        int st = compact_cp(cl);
+    if (!cl->stored) {
+        /* The bytecode is not here to walk, so a streamed class keeps every
+         * pool entry it was written with; its strings were already packed. */
+        st = compact_cp(cl);
         if (st == FX_OK)
             st = compact_strings(cl);
         if (st == FX_OK)
             st = extract_code(cl);
-        if (st != FX_OK) {
-            class_free(cl);
-            return st;
-        }
+    }
+    if (st != FX_OK) {
+        class_free(cl);
+        return st;
     }
 
     *out = cl;
     return FX_OK;
+}
+
+int class_parse(uint8_t *bytes, size_t len, jclass **out)
+{
+    cursor c;
+
+    memset(&c, 0, sizeof c);
+    c.p = bytes;
+    c.end = bytes + len;
+    return parse_class(&c, bytes, len, out);
+}
+
+int class_parse_stream(class_in *in, size_t len, jclass **out)
+{
+    cursor c;
+
+    *out = NULL;
+    if (!in || !in->read || len == 0)
+        return FX_ERR_FORMAT;
+    memset(&c, 0, sizeof c);
+    c.in = in;
+    c.left = (uint32_t)len;
+    return parse_class(&c, NULL, 0, out);
 }
 
 void class_free(jclass *cl)
@@ -886,31 +1176,198 @@ void class_free(jclass *cl)
     if (cl->rom) {
         /* Only the header and the static storage were allocated; every
          * table points into the flash image. */
-        free(cl->static_vals);
-        free(cl);
+        meta_free(cl->static_vals);
+        meta_free(cl);
         return;
     }
-    free(cl->cp);
+    meta_free(cl->cp);
     /* Method/field names and descriptors live in the string block, so there
      * are no per-string frees. */
-    if (cl->strblob) {
-        free(cl->strblob);
+    if (cl->stored || cl->strblob) {
+        meta_free(cl->strblob);
     } else {
         for (i = 0; i < cl->nstrs; i++)
-            free(cl->strs[i]);
+            meta_free(cl->strs[i]);
     }
-    free(cl->name);
-    free(cl->super_name);
-    free(cl->strs);
-    free(cl->codes);
-    free(cl->fields);
-    free(cl->methods);
-    free(cl->statics);
-    free(cl->refmask);
-    free(cl->srefmask);
-    free(cl->static_vals);
-    free(cl->bytes);
-    free(cl);
+    if (cl->stored) {
+        /* Streamed classes own their exception tables and any bytecode a
+         * frame had loaded (no frame can be running once a class is freed). */
+        for (i = 0; i < cl->nmethods; i++) {
+            meta_free((void *)cl->methods[i].exc_table);
+            if (cl->methods[i].code_off)
+                meta_free((void *)cl->methods[i].code);
+        }
+    }
+    meta_free(cl->name);
+    meta_free(cl->super_name);
+    meta_free(cl->strs);
+    meta_free(cl->codes);
+    meta_free(cl->fields);
+    meta_free(cl->src_path);
+    meta_free(cl->methods);
+    meta_free(cl->statics);
+    meta_free(cl->refmask);
+    meta_free(cl->srefmask);
+    meta_free(cl->static_vals);
+    meta_free(cl->bytes);
+    meta_free(cl);
+}
+
+static void drop_hot(jclass *cl, jmethod *keep);
+
+/* A method body larger than CLASS_CODE_WIN is read through a window instead of
+ * being made resident whole. Asphalt's paint loop calls a 12,783-byte state
+ * machine whose body alone was a sixth of the calculator's free arena, and it
+ * had to be re-fitted into a hole that big every frame — first the hole, then
+ * the arena ran out. A window makes a body cost CLASS_CODE_WIN bytes however
+ * big it is. */
+/* Read `n` bytes of m's body from body offset `start` into buf. */
+static int read_body(jclass *cl, jmethod *m, uint8_t *buf, uint32_t start,
+                     uint32_t n)
+{
+    vfs_file *f;
+    uint32_t got = 0;
+    long at = (long)(m->code_off + start);
+
+    f = vfs_open(cl->src_path, 0);
+    if (!f)
+        return FX_ERR_NOTFOUND;
+    if (vfs_seek(f, at) != at) {
+        vfs_close(f);
+        return FX_ERR_FORMAT;
+    }
+    while (got < n) {
+        long r = vfs_read(f, buf + got, (long)(n - got));
+        if (r <= 0) {
+            vfs_close(f);
+            return FX_ERR_FORMAT;
+        }
+        got += (uint32_t)r;
+    }
+    vfs_close(f);
+    return FX_OK;
+}
+
+/* Fetch a streamed method's bytecode for one running frame. Kept in RAM only
+ * while some frame is inside the method, so a game's classes cost their
+ * metadata plus the code it is actually executing — not all 27 KB of it. A
+ * body over CODE_WIN bytes is loaded as its first window only. */
+int class_load_code(jclass *cl, jmethod *m)
+{
+    uint8_t *buf;
+    uint32_t n;
+    int st;
+
+    if (!m)
+        return FX_ERR_NOTFOUND;
+    if (m->code) {
+        if (m->code_off) {
+            m->code_refs++;
+            if (cl)
+                cl->hot_code = m;
+        }
+        return FX_OK;
+    }
+    if (!m->code_off || !cl || !cl->src_path)
+        return FX_ERR_NOTFOUND;     /* native or abstract: no Code attribute */
+    drop_hot(cl, m);
+    n = m->code_len > CLASS_CODE_WIN ? CLASS_CODE_WIN : m->code_len;
+    buf = malloc(n);
+    if (!buf)
+        return FX_ERR_NOSPACE;
+    st = read_body(cl, m, buf, 0, n);
+    if (st != FX_OK) {
+        free(buf);
+        return st;
+    }
+    m->code = buf;
+    m->code_win = 0;
+    m->code_win_len = n;
+    m->code_refs = 1;
+    cl->hot_code = m;
+    return FX_OK;
+}
+
+/* Move the window so that body offset `off` is readable at m->code. The window
+ * always covers the rest of the body when `off` is within CODE_WIN of its end,
+ * so the last instruction of a method can never straddle it. */
+int class_code_seek(jclass *cl, jmethod *m, uint32_t off)
+{
+    uint32_t start, n;
+    int st;
+
+    if (!cl || !m || !m->code || !m->code_off || !cl->src_path)
+        return FX_ERR_NOTFOUND;
+    if (!m->code_win_len || m->code_win_len >= m->code_len)
+        return FX_OK;               /* whole body is resident */
+    if (off >= m->code_len)
+        return FX_ERR_FORMAT;
+    start = off;
+    if (start + CLASS_CODE_WIN > m->code_len)
+        start = m->code_len - CLASS_CODE_WIN;
+    if (start == m->code_win)
+        return FX_OK;
+    n = m->code_len - start;
+    if (n > CLASS_CODE_WIN)
+        n = CLASS_CODE_WIN;
+    st = read_body(cl, m, (uint8_t *)(void *)m->code, start, n);
+    if (st != FX_OK)
+        return st;
+    m->code_win = start;
+    m->code_win_len = n;
+    return FX_OK;
+}
+
+/* True once the method's frames are gone and its code is not the cached one. */
+static void drop_hot(jclass *cl, jmethod *keep)
+{
+    jmethod *h = cl->hot_code;
+
+    if (h && h != keep && h->code && h->code_refs == 0) {
+        free((void *)h->code);
+        h->code = NULL;
+    }
+}
+
+/* Small methods stay cached in the class (a game calls the same helpers in
+ * loops; reopening storage per call would look like a stall). Big ones are
+ * dropped as soon as their last frame returns. */
+#define CODE_CACHE_MAX 2048u
+
+void class_put_code(jclass *cl, jmethod *m)
+{
+    if (!m || !m->code || !m->code_off || !m->code_refs)
+        return;
+    if (--m->code_refs == 0 &&
+        (!cl || cl->hot_code != m || m->code_len > CODE_CACHE_MAX)) {
+        free((void *)m->code);
+        m->code = NULL;
+        if (cl && cl->hot_code == m)
+            cl->hot_code = NULL;
+    }
+}
+
+/* Free every body of `cl` that no frame is running. A streamed body that does
+ * not fit is often one large body short: idle bodies sit in the middle of the
+ * arena, so releasing them lets the allocator coalesce a run big enough for
+ * the body being requested (Asphalt: a 12,783-byte method against an 11,872-
+ * byte largest hole). Bodies still on the stack are untouched. */
+void class_drop_idle_code(jclass *cl)
+{
+    int i;
+
+    if (!cl || cl->rom || !cl->methods)
+        return;
+    for (i = 0; i < cl->nmethods; i++) {
+        jmethod *m = &cl->methods[i];
+
+        if (!m->code || !m->code_off || m->code_refs)
+            continue;                  /* in the class file, or still on a stack */
+        free((void *)m->code);
+        m->code = NULL;
+        if (cl->hot_code == m)
+            cl->hot_code = NULL;
+    }
 }
 
 int class_link(jclass *cl, jclass *(*resolve)(const char *name, void *ud),
@@ -957,7 +1414,7 @@ int class_link(jclass *cl, jclass *(*resolve)(const char *name, void *ud),
     }
     cl->nslots = slot;
     nwords = (int)((slot + 31) / 32);
-    cl->refmask = calloc(nwords ? nwords : 1, sizeof(uint32_t));
+    cl->refmask = meta_zalloc(nwords ? nwords : 1, sizeof(uint32_t));
     if (!cl->refmask)
         return FX_ERR_NOSPACE;
     if (cl->super && cl->super->refmask)
@@ -977,8 +1434,8 @@ int class_link(jclass *cl, jclass *(*resolve)(const char *name, void *ud),
     }
     cl->nstat_slots = sslot;
     nwords = (int)((sslot + 31) / 32);
-    cl->srefmask = calloc(nwords ? nwords : 1, sizeof(uint32_t));
-    cl->static_vals = calloc(sslot ? sslot : 1, sizeof(jslot));
+    cl->srefmask = meta_zalloc(nwords ? nwords : 1, sizeof(uint32_t));
+    cl->static_vals = meta_zalloc(sslot ? sslot : 1, sizeof(jslot));
     if (!cl->srefmask || !cl->static_vals)
         return FX_ERR_NOSPACE;
     for (i = 0; i < cl->nstatics; i++) {

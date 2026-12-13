@@ -40,6 +40,10 @@ void vfs_closedir(vfs_dir *d);
  * truncates. vfs_read/vfs_write return the byte count or -1. vfs_seek moves
  * the absolute offset and returns it. */
 vfs_file *vfs_open(const char *path, int write);
+
+/* Create/truncate and open for reading and writing (the swap file). NULL if
+ * the path cannot be created. */
+vfs_file *vfs_open_rw(const char *path);
 long vfs_read(vfs_file *f, void *buf, long len);
 long vfs_write(vfs_file *f, const void *buf, long len);
 long vfs_seek(vfs_file *f, long off);

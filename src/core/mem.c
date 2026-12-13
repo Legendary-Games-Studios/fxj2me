@@ -5,6 +5,7 @@
  * at most a few hundred KB, so this is cheap compared to allocation rate.
  */
 #include "classfile.h"
+#include "swap.h"
 #include <string.h>
 
 /* 4-byte alignment: every JVM value is a 32-bit slot (longs/doubles are two
@@ -124,7 +125,32 @@ jref heap_alloc(jheap *h, size_t bytes, jclass *cls, uint32_t flags,
 
 void *heap_ptr(jheap *h, jref r)
 {
-    return r == JREF_NULL ? NULL : (void *)(h->base + r);
+    if (r == JREF_NULL)
+        return NULL;
+    /* A swapped array's payload holds a file offset: handing it out as data
+     * would silently corrupt the array. Use vm_arr_read/vm_arr_write. */
+    if (hdr_of(h, r)->flags & JBLK_SWAP)
+        return NULL;
+    return (void *)(h->base + r);
+}
+
+long heap_swap_offset(jheap *h, jref r)
+{
+    if (r == JREF_NULL || !(hdr_of(h, r)->flags & JBLK_SWAP))
+        return -1;
+    return (long)*(uint32_t *)(h->base + r);
+}
+
+/* Return a swapped array's body to the swap file. */
+static void swap_drop(jheap *h, jblk *b, jref r)
+{
+    size_t esize, len;
+
+    if (!(b->flags & JBLK_SWAP))
+        return;
+    esize = JBLK_ESIZE(b) ? JBLK_ESIZE(b) : 1;
+    len = (size_t)b->aux * esize;
+    swap_release((long)*(uint32_t *)(h->base + r), len);
 }
 
 jblk *heap_hdr(jheap *h, jref r)
@@ -138,6 +164,7 @@ void heap_free(jheap *h, jref r)
     if (r == JREF_NULL)
         return;
     b = hdr_of(h, r);
+    swap_drop(h, b, r);
     b->flags = 0;
     b->cls = NULL;
     b->aux = 0;
@@ -220,6 +247,7 @@ void heap_gc(jheap *h)
         while (off < h->size) {
             jblk *b = (jblk *)(h->base + off);
             if ((b->flags & JBLK_INUSE) && !(b->flags & JBLK_MARK)) {
+                swap_drop(h, b, payload_ref(h, b));
                 b->flags = 0;
                 b->cls = NULL;
                 b->aux = 0;

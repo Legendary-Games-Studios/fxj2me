@@ -235,13 +235,13 @@ void vfs_closedir(vfs_dir *d)
     free(d);
 }
 
-vfs_file *vfs_open(const char *path, int write)
+static vfs_file *open_common(const char *path, int flags)
 {
     open_args a;
     vfs_file *f;
 
     a.path = path;
-    a.flags = write ? (O_WRONLY | O_CREAT | O_TRUNC) : O_RDONLY;
+    a.flags = flags;
     a.fd = -1;
     gint_world_switch(GINT_CALL(t_open, (void *)&a));
     if (a.fd < 0)
@@ -254,6 +254,16 @@ vfs_file *vfs_open(const char *path, int write)
     }
     f->fd = a.fd;
     return f;
+}
+
+vfs_file *vfs_open(const char *path, int write)
+{
+    return open_common(path, write ? (O_WRONLY | O_CREAT | O_TRUNC) : O_RDONLY);
+}
+
+vfs_file *vfs_open_rw(const char *path)
+{
+    return open_common(path, O_RDWR | O_CREAT | O_TRUNC);
 }
 
 long vfs_read(vfs_file *f, void *buf, long len)

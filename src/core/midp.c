@@ -140,6 +140,11 @@ static int gfx_begin(vm *v, jref g, fx_surface *s, int *tx, int *ty,
     h = fld_int(v, target, "height");
     if (pix == JREF_NULL || w <= 0 || h <= 0)
         return FX_ERR_NOTFOUND;
+    /* Drawing needs a RAM pointer: an image buffer that went to the swap
+     * file cannot be a surface. This only happens when the heap was already
+     * full, so the call fails where it used to. */
+    if (vm_arr_swapped(v, pix))
+        return FX_ERR_NOTFOUND;
     fx_init(s, (uint8_t *)heap_ptr(&v->heap, pix), w, h);
     fx_set_clip(s, fld_int(v, g, "clipX"), fld_int(v, g, "clipY"),
                 fld_int(v, g, "clipW"), fld_int(v, g, "clipH"));
@@ -160,6 +165,8 @@ static int img_surface(vm *v, jref img, fx_surface *s)
     w = fld_int(v, img, "width");
     h = fld_int(v, img, "height");
     if (pix == JREF_NULL || w <= 0 || h <= 0)
+        return FX_ERR_NOTFOUND;
+    if (vm_arr_swapped(v, pix))
         return FX_ERR_NOTFOUND;
     fx_init(s, (uint8_t *)heap_ptr(&v->heap, pix), w, h);
     return FX_OK;
@@ -199,8 +206,19 @@ static const uint8_t png_bayer[4][4] = {
     { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 }
 };
 
-/* Decode a PNG into a malloc'd 1bpp buffer (bit = black, MSB-first rows). */
-static int png_decode(const uint8_t *d, size_t len,
+/* Decode a PNG into a malloc'd 1bpp buffer (bit = black, MSB-first rows).
+ *
+ * The inflate output (h*(rowbytes+1)) is the decode's largest allocation and
+ * the inflater needs it contiguous. On this machine the core arena and the
+ * Java heap share one ~54 KB budget, and by the time a suite decodes its art
+ * the arena is full of class metadata: Asphalt's 100x27 atlas asks for 2,727
+ * bytes with `+2k` free on the fault screen, its own `catch` turns the raise
+ * into a null glyph table, and the next text blit dies on the null. When the
+ * core arena cannot place that buffer it is taken from the Java heap instead
+ * (a MIDlet's own arrays live there, and it held 9 KB free at that moment).
+ * The fast path is unchanged: a decode whose malloc() succeeds never touches
+ * the VM heap, so a suite that already fits its arena decodes as before. */
+static int png_decode(vm *v, const uint8_t *d, size_t len,
                       uint8_t **out, int *ow, int *oh)
 {
     static const uint8_t sig[8] = {
@@ -208,18 +226,23 @@ static int png_decode(const uint8_t *d, size_t len,
     };
     uint8_t pal[768];
     int npal = 0;
-    uint8_t *idat = NULL, *raw = NULL, *bits = NULL;
+    /* The IDAT payload is only inflated, never modified, so a one-chunk stream
+     * (what every editor writes) is pointed at inside `d` instead of being
+     * copied: on the calculator that copy was the largest single allocation in
+     * the decode path — a second copy of the whole PNG beside the one the
+     * MIDlet already had in the Java heap. A split IDAT still needs a copy. */
+    const uint8_t *idat = NULL;
+    uint8_t *idat_copy = NULL, *raw = NULL, *bits = NULL;
+    jref raw_ref = JREF_NULL;
+    int raw_root = -1;          /* >= 0: `raw` is a rooted Java byte[] body */
     size_t idat_len = 0, raw_need;
+    int idat_chunks = 0;
     int w = 0, h = 0, depth = 0, color = 0, ch = 0, rowbytes, bpp;
     int x, y, r = FX_ERR_FORMAT;
     size_t pos;
 
     if (len < 8 || memcmp(d, sig, 8) != 0)
         return FX_ERR_FORMAT;
-
-    idat = malloc(len);
-    if (!idat)
-        return FX_ERR_NOSPACE;
 
     for (pos = 8; pos + 8 <= len; ) {
         uint32_t clen = png_u32(d + pos);
@@ -243,8 +266,21 @@ static int png_decode(const uint8_t *d, size_t len,
         } else if (memcmp(type, "IDAT", 4) == 0) {
             if (idat_len + clen > len)
                 goto done;
-            memcpy(idat + idat_len, body, clen);
+            if (idat_chunks == 1) {
+                idat_copy = malloc(len);
+                if (!idat_copy) {
+                    r = FX_ERR_NOSPACE;
+                    goto done;
+                }
+                memcpy(idat_copy, idat, idat_len);
+                idat = idat_copy;
+            }
+            if (idat_copy)
+                memcpy(idat_copy + idat_len, body, clen);
+            else
+                idat = body;
             idat_len += clen;
+            idat_chunks++;
         } else if (memcmp(type, "IEND", 4) == 0) {
             break;
         }
@@ -278,8 +314,26 @@ static int png_decode(const uint8_t *d, size_t len,
         goto done;
     raw = malloc(raw_need);
     if (!raw) {
+        /* The arena has no run that big: borrow the Java heap, which has the
+         * array-sized room the arena no longer does. */
+        int nroots = (int)(sizeof v->alloc_roots / sizeof v->alloc_roots[0]);
+
         r = FX_ERR_NOSPACE;
-        goto done;
+        if (raw_need > 0xffffffffu || v->nalloc_roots >= nroots)
+            goto done;
+        raw_ref = vm_alloc_noswap(v, raw_need, NULL, JBLK_ARRAY,
+                                  (uint32_t)raw_need);
+        if (raw_ref == JREF_NULL)
+            goto done;
+        /* Nothing roots it until the image exists: an allocation inside the
+         * decode (or a MIDlet tick) must not collect it mid-inflate. */
+        raw_root = v->nalloc_roots;
+        v->alloc_roots[raw_root] = raw_ref;
+        v->nalloc_roots = raw_root + 1;
+        raw = (uint8_t *)heap_ptr(&v->heap, raw_ref);
+        if (!raw)
+            goto done;
+        r = FX_ERR_FORMAT;      /* a later inflate/filter failure is the file */
     }
     {
         inf_ctx c;
@@ -366,8 +420,13 @@ static int png_decode(const uint8_t *d, size_t len,
     r = FX_OK;
 
 done:
-    free(idat);
-    free(raw);
+    if (raw_root >= 0) {
+        v->alloc_roots[raw_root] = JREF_NULL;
+        v->nalloc_roots = raw_root;   /* the buffer is plain garbage now */
+    }
+    free(idat_copy);
+    if (raw_root < 0)
+        free(raw);
     free(bits);
     return r;
 }
@@ -385,7 +444,8 @@ static jref make_image(vm *v, int w, int h, const uint8_t *bits)
     if (img == JREF_NULL)
         return JREF_NULL;
     v->tmp[0] = img;
-    pix = vm_alloc(v, nbytes, NULL, JBLK_ARRAY, (uint32_t)nbytes);
+    /* A pixel buffer must stay addressable: never swap it. */
+    pix = vm_alloc_noswap(v, nbytes, NULL, JBLK_ARRAY, (uint32_t)nbytes);
     v->tmp[0] = JREF_NULL;
     if (pix == JREF_NULL)
         return JREF_NULL;
@@ -671,7 +731,6 @@ static int ng_drawRGB(vm *v, jthread *t, jclass *oc,
     int32_t x = args[4].i, y = args[5].i, w = args[6].i, h = args[7].i;
     int alpha = args[8].i;
     jblk *b;
-    const int32_t *rgb;
     int i, j;
     (void)t; (void)oc; (void)ret;
 
@@ -681,16 +740,18 @@ static int ng_drawRGB(vm *v, jthread *t, jclass *oc,
     if (arr == JREF_NULL)
         return vm_throw(v, t, "java/lang/NullPointerException", "drawRGB");
     b = heap_hdr(&v->heap, arr);
-    rgb = (const int32_t *)heap_ptr(&v->heap, arr);
 
     for (j = 0; j < h; j++) {
         for (i = 0; i < w; i++) {
             int32_t idx = off + (int32_t)j * scan + i;
             uint32_t c;
+            int32_t px;
             int rr, gg, bb, aa, lum, black;
             if (idx < 0 || (uint32_t)idx >= b->aux)
                 continue;
-            c = (uint32_t)rgb[idx];
+            if (vm_arr_read(v, arr, (uint32_t)idx * 4u, &px, 4) != 4)
+                continue;
+            c = (uint32_t)px;
             aa = (int)((c >> 24) & 0xff);
             if (alpha && aa < 128)
                 continue;                    /* transparent pixel */
@@ -715,7 +776,6 @@ static int ng_getRGB(vm *v, jthread *t, jclass *oc,
     int32_t off = args[2].i, scan = args[3].i;
     int32_t x = args[4].i, y = args[5].i, w = args[6].i, h = args[7].i;
     jblk *b;
-    int32_t *rgb;
     int i, j;
     (void)t; (void)oc; (void)ret;
 
@@ -724,20 +784,21 @@ static int ng_getRGB(vm *v, jthread *t, jclass *oc,
     if (arr == JREF_NULL)
         return vm_throw(v, t, "java/lang/NullPointerException", "getRGB");
     b = heap_hdr(&v->heap, arr);
-    rgb = (int32_t *)heap_ptr(&v->heap, arr);
 
     for (j = 0; j < h; j++) {
         for (i = 0; i < w; i++) {
             int32_t idx = off + (int32_t)j * scan + i;
-            int px = x + i, py = y + j, v;
+            int px = x + i, py = y + j, lum;
+            int32_t out;
             if (idx < 0 || (uint32_t)idx >= b->aux)
                 continue;
-            if (px < 0 || py < 0 || px >= s.w || py >= s.h) {
-                rgb[idx] = 0;               /* outside: transparent black */
-                continue;
+            if (px < 0 || py < 0 || px >= s.w || py >= s.h)
+                out = 0;                    /* outside: transparent black */
+            else {
+                lum = fx_pixel_get(&s, px, py);
+                out = lum ? (int32_t)0xff000000 : (int32_t)0xffffffff;
             }
-            v = fx_pixel_get(&s, px, py);
-            rgb[idx] = v ? (int32_t)0xff000000 : (int32_t)0xffffffff;
+            vm_arr_write(v, arr, (uint32_t)idx * 4u, &out, 4);
         }
     }
     return FX_OK;
@@ -761,8 +822,28 @@ static int ng_decodePNG(vm *v, jthread *t, jclass *oc,
     if (off < 0 || len < 0 || (uint32_t)(off + len) > b->aux)
         return vm_throw(v, t, "java/lang/IllegalArgumentException",
                         "decodePNG range");
-    r = png_decode((const uint8_t *)heap_ptr(&v->heap, data) + off,
-                   (size_t)len, &bits, &w, &h);
+    if (vm_arr_swapped(v, data)) {
+        /* The decoder needs the compressed bytes contiguously. The array is
+         * not taking RAM, so the copy is charged to the core heap; if that
+         * fails the call fails, exactly as it did before the swap. */
+        uint8_t *tmp = malloc((size_t)(len ? len : 1));
+        if (!tmp)
+            return vm_throw(v, t, "java/lang/OutOfMemoryError", "decodePNG");
+        if (vm_arr_read(v, data, (uint32_t)off, tmp, (uint32_t)len) !=
+            (long)len) {
+            free(tmp);
+            return vm_throw(v, t, "java/lang/IllegalArgumentException",
+                            "decodePNG range");
+        }
+        r = png_decode(v, tmp, (size_t)len, &bits, &w, &h);
+        free(tmp);
+    } else {
+        r = png_decode(v, (const uint8_t *)heap_ptr(&v->heap, data) + off,
+                       (size_t)len, &bits, &w, &h);
+    }
+    if (r == FX_ERR_NOSPACE)    /* neither pool could place the decode: memory,
+                                 * not the file, and worth a bigger heap */
+        return vm_throw(v, t, "java/lang/OutOfMemoryError", "decodePNG");
     if (r != FX_OK)
         return vm_throw(v, t, "java/lang/IllegalArgumentException",
                         "unsupported PNG");
@@ -773,9 +854,350 @@ static int ng_decodePNG(vm *v, jthread *t, jclass *oc,
     return FX_OK;
 }
 
+/*--- Nokia UI: DirectGraphics ------------------------------------------
+ *
+ * The framebuffer is 1 bit, so drawPixels() reduces every source format to
+ * luminance and dithers it like drawRGB(); getPixels() reports the rendered
+ * frame as black/white. Format constants mirror
+ * lib/java/com/nokia/mid/ui/DirectGraphics.java. */
+
+enum {
+    NK_1GRAY = 1, NK_1GRAY_V = 2, NK_2GRAY = 3, NK_4GRAY = 4,
+    NK_8GRAY = 5, NK_332 = 6, NK_444 = 7, NK_4444 = 8, NK_565 = 9,
+    NK_555 = 10, NK_888 = 11, NK_8888 = 12
+};
+
+enum {
+    NK_FLIP_H = 0x2000, NK_FLIP_V = 0x4000, NK_ROT90 = 0x8000,
+    NK_ROT180 = 0x1000, NK_ROT270 = 0x200
+};
+
+static int nk_bits(int fmt)
+{
+    switch (fmt) {
+    case NK_1GRAY:
+    case NK_1GRAY_V:
+        return 1;
+    case NK_2GRAY:
+        return 2;
+    case NK_4GRAY:
+        return 4;
+    case NK_8GRAY:
+    case NK_332:
+        return 8;
+    case NK_444:
+    case NK_4444:
+    case NK_565:
+    case NK_555:
+        return 16;
+    default:
+        return 32;
+    }
+}
+
+/* Read one source pixel. off/scan count bytes for the packed byte and 32-bit
+ * formats, shorts for the 16-bit ones. Returns luminance 0..255 or -1 for a
+ * transparent pixel. */
+static int nk_lum(vm *vmp, jref arr, uint32_t nbytes, int fmt, int32_t off,
+                  int32_t scan, int sx, int sy, int sh, int transp)
+{
+    uint32_t v = 0;
+    int r = 0, g = 0, b = 0, a = 0xff, bits = nk_bits(fmt);
+
+    if (bits < 8) {
+        int32_t bit = fmt == NK_1GRAY_V ? sx * sh + sy
+                                        : sy * scan * 8 + sx * bits;
+
+        int32_t bi = off + (bit >> 3);
+        int shift = 8 - bits - (int)(bit & 7);
+        uint8_t byte = 0;
+
+        if (shift < 0 || bi < 0 || (uint32_t)bi >= nbytes)
+            return -1;
+        vm_arr_read(vmp, arr, (uint32_t)bi, &byte, 1);
+        v = (uint32_t)(byte >> shift) & ((1u << bits) - 1);
+    } else if (bits == 8) {
+        int32_t idx = off + sy * scan + sx;
+        uint8_t byte = 0;
+        if (idx < 0 || (uint32_t)idx >= nbytes)
+            return -1;
+        vm_arr_read(vmp, arr, (uint32_t)idx, &byte, 1);
+        v = byte;
+    } else if (bits == 16) {
+        int32_t idx = off + sy * scan + sx;
+        uint16_t h;
+        if (idx < 0 || (uint32_t)(idx + 1) * 2 > nbytes)
+            return -1;
+        vm_arr_read(vmp, arr, (uint32_t)idx * 2u, &h, 2);
+        v = h;
+    } else {
+        int32_t idx = off + sy * scan + sx * 4;
+        if (idx < 0 || (uint32_t)idx + 4 > nbytes)
+            return -1;
+        vm_arr_read(vmp, arr, (uint32_t)idx, &v, 4);
+    }
+
+    switch (fmt) {
+    case NK_1GRAY:
+    case NK_1GRAY_V:
+        r = g = b = v ? 255 : 0;
+        break;
+    case NK_2GRAY:
+        r = g = b = (int)v * 85;
+        break;
+    case NK_4GRAY:
+        r = g = b = (int)v * 17;
+        break;
+    case NK_8GRAY:
+        r = g = b = (int)v;
+        break;
+    case NK_332:
+        r = ((int)v >> 5) * 255 / 7;
+        g = (((int)v >> 2) & 7) * 255 / 7;
+        b = ((int)v & 3) * 255 / 3;
+        break;
+    case NK_444:
+        r = ((int)v >> 8) * 17;
+        g = (((int)v >> 4) & 15) * 17;
+        b = ((int)v & 15) * 17;
+        break;
+    case NK_4444:
+        a = (((int)v >> 12) & 15) * 17;
+        r = (((int)v >> 8) & 15) * 17;
+        g = (((int)v >> 4) & 15) * 17;
+        b = ((int)v & 15) * 17;
+        break;
+    case NK_565:
+        r = (((int)v >> 11) & 31) * 255 / 31;
+        g = (((int)v >> 5) & 63) * 255 / 63;
+        b = ((int)v & 31) * 255 / 31;
+        break;
+    case NK_555:
+        r = (((int)v >> 10) & 31) * 255 / 31;
+        g = (((int)v >> 5) & 31) * 255 / 31;
+        b = ((int)v & 31) * 255 / 31;
+        break;
+    case NK_888:
+        r = (int)((v >> 16) & 0xff);
+        g = (int)((v >> 8) & 0xff);
+        b = (int)(v & 0xff);
+        break;
+    default:                                       /* NK_8888 */
+        a = (int)((v >> 24) & 0xff);
+        r = (int)((v >> 16) & 0xff);
+        g = (int)((v >> 8) & 0xff);
+        b = (int)(v & 0xff);
+        break;
+    }
+    if (transp && a < 128)
+        return -1;
+    return (r * 30 + g * 59 + b * 11) / 100;
+}
+
+/* Store one rendered pixel in the requested format. */
+static void nk_store(vm *vmp, jref arr, uint32_t nbytes, int fmt, int32_t off,
+                     int32_t scan, int sx, int sy, int sh, int lum)
+{
+    int bits = nk_bits(fmt);
+    int r = lum, g = lum, b = lum;
+
+    if (bits < 8) {
+        int32_t bit = fmt == NK_1GRAY_V ? sx * sh + sy
+                                        : sy * scan * 8 + sx * bits;
+        int32_t bi = off + (bit >> 3);
+        int shift = 8 - bits - (int)(bit & 7);
+        uint8_t mask, byte = 0;
+        int val = bits == 1 ? (lum ? 1 : 0) : (bits == 2 ? (lum ? 3 : 0) :
+                                               (lum ? 15 : 0));
+
+        if (shift < 0 || bi < 0 || (uint32_t)bi >= nbytes)
+            return;
+        mask = (uint8_t)(((1u << bits) - 1) << shift);
+        vm_arr_read(vmp, arr, (uint32_t)bi, &byte, 1);
+        byte = (uint8_t)((byte & ~mask) | ((uint8_t)val << shift));
+        vm_arr_write(vmp, arr, (uint32_t)bi, &byte, 1);
+        return;
+    }
+    if (bits == 8) {
+        int32_t idx = off + sy * scan + sx;
+        uint8_t byte;
+        if (idx < 0 || (uint32_t)idx >= nbytes)
+            return;
+        byte = fmt == NK_332 ? (uint8_t)(((r >> 5) << 5) | ((g >> 5) << 2) |
+                                         (b >> 6)) : (uint8_t)lum;
+        vm_arr_write(vmp, arr, (uint32_t)idx, &byte, 1);
+        return;
+    }
+    if (bits == 16) {
+        int32_t idx = off + sy * scan + sx;
+        uint16_t v;
+        if (idx < 0 || (uint32_t)(idx + 1) * 2 > nbytes)
+            return;
+        switch (fmt) {
+        case NK_4444:
+            v = 0xF000 | (uint16_t)(((r >> 4) << 8) | ((g >> 4) << 4) |
+                                    (b >> 4));
+            break;
+        case NK_444:
+            v = (uint16_t)(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
+            break;
+        case NK_555:
+            v = (uint16_t)(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+            break;
+        default:                                   /* NK_565 */
+            v = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            break;
+        }
+        vm_arr_write(vmp, arr, (uint32_t)idx * 2u, &v, 2);
+        return;
+    }
+    {
+        int32_t idx = off + sy * scan + sx * 4;
+        uint32_t v = fmt == NK_8888
+                         ? ((uint32_t)0xff << 24) | ((uint32_t)r << 16) |
+                               ((uint32_t)g << 8) | (uint32_t)b
+                         : ((uint32_t)r << 16) | ((uint32_t)g << 8) |
+                               (uint32_t)b;
+        if (idx < 0 || (uint32_t)idx + 4 > nbytes)
+            return;
+        vm_arr_write(vmp, arr, (uint32_t)idx, &v, 4);
+    }
+}
+
+static int nd_drawPixels(vm *v, jthread *t, jclass *oc,
+                         const jslot *args, jslot *ret)
+{
+    fx_surface s;
+    jref arr = args[1].r;
+    jblk *b;
+    uint32_t nbytes;
+    int32_t off = args[3].i, scan = args[4].i;
+    int32_t x = args[5].i, y = args[6].i, w = args[7].i, h = args[8].i;
+    int32_t manip = args[9].i, fmt = args[10].i;
+    int tx, ty, col, transp = args[2].i != 0;
+    int rot = (int)(manip & (NK_ROT90 | NK_ROT180 | NK_ROT270));
+    int dw = (rot == NK_ROT90 || rot == NK_ROT270) ? h : w;
+    int dh = (rot == NK_ROT90 || rot == NK_ROT270) ? w : h;
+    int i, j;
+    (void)oc; (void)ret;
+
+    if (gfx_begin(v, args[0].r, &s, &tx, &ty, &col) != FX_OK)
+        return FX_OK;
+    (void)col;
+    if (arr == JREF_NULL)
+        return vm_throw(v, t, "java/lang/NullPointerException", "drawPixels");
+    b = heap_hdr(&v->heap, arr);
+    nbytes = b->aux * 2u;
+
+    for (j = 0; j < dh; j++) {
+        for (i = 0; i < dw; i++) {
+            int sx, sy, lum;
+
+            if (rot == NK_ROT90) {
+                sx = j;
+                sy = h - 1 - i;
+            } else if (rot == NK_ROT180) {
+                sx = w - 1 - i;
+                sy = h - 1 - j;
+            } else if (rot == NK_ROT270) {
+                sx = w - 1 - j;
+                sy = i;
+            } else {
+                sx = i;
+                sy = j;
+            }
+            if (manip & NK_FLIP_H)
+                sx = w - 1 - sx;
+            if (manip & NK_FLIP_V)
+                sy = h - 1 - sy;
+            if (sx < 0 || sy < 0 || sx >= w || sy >= h)
+                continue;
+            lum = nk_lum(v, arr, nbytes, (int)fmt, off, scan, sx, sy, h,
+                         transp);
+            if (lum < 0)
+                continue;
+            {
+                int black = lum <
+                            png_bayer[(y + j) & 3][(x + i) & 3] * 16 + 8;
+                fx_pixel(&s, x + i + tx, y + j + ty, black);
+            }
+        }
+    }
+    return FX_OK;
+}
+
+static int nd_getPixels(vm *v, jthread *t, jclass *oc,
+                        const jslot *args, jslot *ret)
+{
+    jref target = fld_ref(v, args[0].r, "target",
+                          "Ljavax/microedition/lcdui/Image;");
+    jref arr = args[1].r;
+    jblk *b;
+    fx_surface s;
+    uint32_t nbytes;
+    int32_t off = args[2].i, scan = args[3].i;
+    int32_t x = args[4].i, y = args[5].i, w = args[6].i, h = args[7].i;
+    int32_t fmt = args[8].i;
+    int i, j;
+    (void)oc; (void)ret;
+
+    if (img_surface(v, target, &s) != FX_OK)
+        return FX_OK;
+    if (arr == JREF_NULL)
+        return vm_throw(v, t, "java/lang/NullPointerException", "getPixels");
+    b = heap_hdr(&v->heap, arr);
+    nbytes = b->aux * 2u;
+
+    for (j = 0; j < h; j++) {
+        for (i = 0; i < w; i++) {
+            int px = x + i, py = y + j, lum;
+
+            if (px < 0 || py < 0 || px >= s.w || py >= s.h)
+                lum = 0;                    /* outside: transparent black */
+            else
+                lum = fx_pixel_get(&s, px, py) ? 0 : 255;
+            nk_store(v, arr, nbytes, (int)fmt, off, scan, i, j, h, lum);
+        }
+    }
+    return FX_OK;
+}
+
+/*--- yield points ------------------------------------------------------
+ *
+ * A MIDlet that starts a Thread runs its loop on our only interpreter
+ * thread, so nothing else gets to touch the keypad or the screen until it
+ * returns. sleep()/yield() (and Canvas.serviceRepaints(), which yields) are
+ * where the launcher gets its turn: paint what the MIDlet asked for, then
+ * run the platform tick that reads keys, pushes the frame and paces the
+ * loop. A run() that never yields is still fatal; that is the honest limit
+ * of one interpreter stack. */
+
+static midp_service_fn service_fn;
+static int in_tick;
+static unsigned frame_gen;
+
+void midp_set_service(midp_service_fn fn) { service_fn = fn; }
+unsigned midp_frame_gen(void) { return frame_gen; }
+
+static int nt_thread_sleep(vm *v, jthread *t, jclass *oc,
+                           const jslot *args, jslot *ret)
+{
+    (void)v; (void)t; (void)oc; (void)ret;
+    return midp_tick(args ? (long)args[0].i : 0);
+}
+
+static int nt_thread_yield(vm *v, jthread *t, jclass *oc,
+                           const jslot *args, jslot *ret)
+{
+    (void)v; (void)t; (void)oc; (void)args; (void)ret;
+    return midp_tick(0);
+}
+
 /*--- registry ----------------------------------------------------------*/
 
 static const jnat_entry midp_table[] = {
+    { "java/lang/Thread", "sleep", "(J)V", nt_thread_sleep },
+    { "java/lang/Thread", "yield", "()V", nt_thread_yield },
     { "javax/microedition/lcdui/Graphics", "drawLine", "(IIII)V",
       ng_drawLine },
     { "javax/microedition/lcdui/Graphics", "drawRect", "(IIII)V",
@@ -808,6 +1230,10 @@ static const jnat_entry midp_table[] = {
       ng_getRGB },
     { "javax/microedition/lcdui/Image", "decodePNG",
       "([BII)Ljavax/microedition/lcdui/Image;", ng_decodePNG },
+    { "com/nokia/mid/ui/DirectGraphics", "nDrawPixels",
+      "(Ljavax/microedition/lcdui/Graphics;[SZIIIIIIII)V", nd_drawPixels },
+    { "com/nokia/mid/ui/DirectGraphics", "nGetPixels",
+      "(Ljavax/microedition/lcdui/Graphics;[SIIIIIII)V", nd_getPixels },
 };
 
 static void register_natives(void)
@@ -909,6 +1335,7 @@ int midp_start(vm *v, jthread *t, const midlet_info *info)
     memset(&st, 0, sizeof st);
     st.v = v;
     st.t = t;
+    frame_gen = 0;
     register_natives();
     ensure_roots(v);
 
@@ -960,8 +1387,19 @@ int midp_start(vm *v, jthread *t, const midlet_info *info)
 static void clear_frame(vm *v)
 {
     jref pix = fld_ref(v, st.screen, "pix", "[B");
-    if (pix != JREF_NULL)
-        memset(heap_ptr(&v->heap, pix), 0, MIDP_FRAME_SIZE);
+    uint8_t zeros[64];
+    uint32_t done = 0;
+
+    if (pix == JREF_NULL)
+        return;
+    memset(zeros, 0, sizeof zeros);
+    while (done < MIDP_FRAME_SIZE) {
+        uint32_t chunk = MIDP_FRAME_SIZE - done;
+        if (chunk > sizeof zeros)
+            chunk = sizeof zeros;
+        vm_arr_write(v, pix, done, zeros, chunk);
+        done += chunk;
+    }
 }
 
 static int do_paint(void)
@@ -999,6 +1437,51 @@ static int do_paint(void)
     return r;
 }
 
+int midp_tick(long ms)
+{
+    vm *v = st.v;
+    jthread *t = st.t;
+    jslot ret[2];
+    int r;
+
+    if (!st.midlet || st.finished || in_tick)
+        return FX_OK;                   /* nested yield from a paint */
+    in_tick = 1;
+
+    /* the frame the MIDlet asked for, before the tick presents it */
+    r = m_static(v, t, "javax/microedition/lcdui/Display",
+                 "takeRepaintRequest", "()Z", NULL, ret);
+    if (r == FX_OK && ret[0].i) {
+        r = do_paint();
+        if (r == FX_OK)
+            frame_gen++;
+    }
+    if (r == FX_OK && service_fn)
+        r = service_fn(ms);
+    in_tick = 0;
+
+    if (r == FX_OK)
+        return FX_OK;
+    if (t->exception != JREF_NULL)
+        return FX_ERR_JAVA;             /* let the exception unwind */
+    if (!t->error || !t->error[0])
+        midp_abort("MIDlet stopped");   /* the hook did not say why */
+    return FX_ERR_ABORT;
+}
+
+int midp_abort(const char *why)
+{
+    static char text[64];
+    const char *w = why ? why : "MIDlet stopped";
+
+    if (w != text)
+        snprintf(text, sizeof text, "%s", w);
+    st.finished = 1;
+    if (st.t)
+        st.t->error = text;
+    return FX_ERR_ABORT;
+}
+
 int midp_poll(void)
 {
     vm *v = st.v;
@@ -1034,6 +1517,13 @@ int midp_poll(void)
         if (r != FX_OK)
             return app_fail();
     }
+
+    /* A queued Thread runs here, after the frame is painted. There is no
+     * preemption: a run() that loops forever keeps the pump from returning
+     * (see Thread.java and the DESIGN note on threading). */
+    r = m_static(v, t, "java/lang/Thread", "__poll", "()V", NULL, NULL);
+    if (r != FX_OK)
+        return app_fail();
 
     /* lifecycle: notifyDestroyed() -> destroyApp(true) */
     r = m_call(v, t, st.midlet, "isDestroyed", "()Z", NULL, ret);
@@ -1126,7 +1616,7 @@ const uint8_t *midp_frame(void)
     if (!st.screen)
         return NULL;
     pix = fld_ref(st.v, st.screen, "pix", "[B");
-    if (pix == JREF_NULL)
+    if (pix == JREF_NULL || vm_arr_swapped(st.v, pix))
         return NULL;
     return (const uint8_t *)heap_ptr(&st.v->heap, pix);
 }

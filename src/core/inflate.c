@@ -13,15 +13,34 @@ struct huff {
     int16_t symbol[MAXCODES]; /* symbols ordered by code   */
 };
 
-/* --- bit reader (LSB-first) ------------------------------------------- */
+/* --- input (LSB-first bit reader over one byte source) ----------------- */
+
+/* One compressed byte, from memory or from the caller's stream. */
+static int next_byte(inf_ctx *c)
+{
+    if (c->fill) {
+        if (c->inpos == c->inlen) {
+            size_t n = c->fill(c->fillctx, c->inbuf, sizeof c->inbuf);
+            if (n == 0 || n > sizeof c->inbuf)
+                return -1;
+            c->inpos = 0;
+            c->inlen = n;
+        }
+        return c->inbuf[c->inpos++];
+    }
+    if (c->srcpos >= c->srclen)
+        return -1;
+    return c->src[c->srcpos++];
+}
 
 static int bits(inf_ctx *c, int need)
 {
     uint32_t val = c->bitbuf;
     while (c->bitcnt < need) {
-        if (c->srcpos >= c->srclen)
+        int b = next_byte(c);
+        if (b < 0)
             return -1;
-        val |= (uint32_t)c->src[c->srcpos++] << c->bitcnt;
+        val |= (uint32_t)b << c->bitcnt;
         c->bitcnt += 8;
     }
     c->bitbuf = val >> need;
@@ -118,11 +137,43 @@ static void fixed_tables(struct huff *lencode, struct huff *distcode)
 
 /* --- output ----------------------------------------------------------- */
 
+/* Send the oldest `n` produced-but-unsent bytes to the sink. Bytes at index
+ * < out_total - maxdist can no longer be back-referenced, so only those are
+ * ever passed here. */
+static int win_flush(inf_ctx *c, size_t n)
+{
+    while (n) {
+        size_t at = (size_t)(c->flushed % c->win_cap);
+        size_t run = c->win_cap - at;
+
+        if (run > n)
+            run = n;
+        if (c->sink(c->skctx, c->win + at, run) != 0)
+            return -1;
+        c->flushed += (uint32_t)run;
+        n -= run;
+    }
+    return 0;
+}
+
 static int putbyte(inf_ctx *c, uint8_t b)
 {
-    if (c->dstpos >= c->dstcap)
-        return -1;
-    c->dst[c->dstpos++] = b;
+    if (!c->win) {
+        if (c->dstpos >= c->dstcap)
+            return -1;
+        c->dst[c->dstpos++] = b;
+        return 0;
+    }
+    /* Keep one slot free: the ring holds every byte a back-reference can
+     * still reach, and the flush below never drops one of those. */
+    if ((size_t)(c->out_total - c->flushed) >= c->win_cap - 1) {
+        if (win_flush(c, (size_t)(c->out_total - c->flushed) - c->maxdist) != 0)
+            return -1;
+    }
+    c->win[c->win_pos++] = b;
+    if (c->win_pos == c->win_cap)
+        c->win_pos = 0;
+    c->out_total++;
     return 0;
 }
 
@@ -130,22 +181,26 @@ static int putbyte(inf_ctx *c, uint8_t b)
 
 static int stored_block(inf_ctx *c)
 {
-    unsigned len;
+    unsigned len, nlen, i;
+    int b0, b1, b2, b3;
 
     c->bitbuf = 0;
     c->bitcnt = 0;                       /* align to byte boundary */
-    if (c->srcpos + 4 > c->srclen)
+    b0 = next_byte(c);
+    b1 = next_byte(c);
+    b2 = next_byte(c);
+    b3 = next_byte(c);
+    if (b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0)
         return -1;
-    len = (unsigned)c->src[c->srcpos] | ((unsigned)c->src[c->srcpos + 1] << 8);
-    if (len != (0xffffu ^ ((unsigned)c->src[c->srcpos + 2] |
-                           ((unsigned)c->src[c->srcpos + 3] << 8))))
+    len = (unsigned)b0 | ((unsigned)b1 << 8);
+    nlen = (unsigned)b2 | ((unsigned)b3 << 8);
+    if (len != (nlen ^ 0xffffu))
         return -1;                       /* nlen must be ~len */
-    c->srcpos += 4;
-    if (c->srcpos + len > c->srclen || c->dstpos + len > c->dstcap)
-        return -1;
-    memcpy(c->dst + c->dstpos, c->src + c->srcpos, len);
-    c->srcpos += len;
-    c->dstpos += len;
+    for (i = 0; i < len; i++) {
+        int b = next_byte(c);
+        if (b < 0 || putbyte(c, (uint8_t)b) < 0)
+            return -1;
+    }
     return 0;
 }
 
@@ -249,11 +304,25 @@ static int compressed_block(inf_ctx *c, const struct huff *lencode,
                     return -1;
                 dist = (unsigned)dbase[dsym] + (unsigned)extra;
             }
-            if (dist > c->dstpos || len > c->dstcap - c->dstpos)
-                return -1;
-            for (i = 0; i < len; i++) {
-                if (putbyte(c, c->dst[c->dstpos - dist]) < 0)
+            if (c->win) {
+                size_t at;
+
+                if (dist > c->out_total || dist > c->maxdist)
                     return -1;
+                at = (size_t)((c->out_total - dist) % c->win_cap);
+                for (i = 0; i < len; i++) {
+                    if (putbyte(c, c->win[at]) < 0)
+                        return -1;
+                    if (++at == c->win_cap)
+                        at = 0;
+                }
+            } else {
+                if (dist > c->dstpos || len > c->dstcap - c->dstpos)
+                    return -1;
+                for (i = 0; i < len; i++) {
+                    if (putbyte(c, c->dst[c->dstpos - dist]) < 0)
+                        return -1;
+                }
             }
         }
     }
@@ -264,14 +333,26 @@ static int compressed_block(inf_ctx *c, const struct huff *lencode,
 void inf_init(inf_ctx *c, const void *src, size_t srclen,
               void *dst, size_t dstcap)
 {
+    memset(c, 0, sizeof *c);
     c->src = (const uint8_t *)src;
     c->srclen = srclen;
-    c->srcpos = 0;
     c->dst = (uint8_t *)dst;
     c->dstcap = dstcap;
-    c->dstpos = 0;
-    c->bitbuf = 0;
-    c->bitcnt = 0;
+}
+
+void inf_init_window(inf_ctx *c, inf_read_fn read, void *rctx,
+                     uint8_t *window, size_t cap, size_t flush,
+                     inf_sink_fn sink, void *sctx)
+{
+    memset(c, 0, sizeof *c);
+    c->fill = read;
+    c->fillctx = rctx;
+    c->win = window;
+    c->win_cap = cap;
+    c->win_flush = flush;
+    c->maxdist = cap - flush;
+    c->sink = sink;
+    c->skctx = sctx;
 }
 
 int inf_run(inf_ctx *c)
@@ -299,7 +380,12 @@ int inf_run(inf_ctx *c)
         }
         if (err != 0)
             return err < 0 && err != FX_ERR_FORMAT ? err : FX_ERR_FORMAT;
-        if (final)
+        if (final) {
+            /* Everything produced is handed over before we claim success. */
+            if (c->win &&
+                win_flush(c, (size_t)(c->out_total - c->flushed)) != 0)
+                return FX_ERR;
             return FX_OK;
+        }
     }
 }

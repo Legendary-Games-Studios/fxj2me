@@ -303,11 +303,13 @@ int main(int argc, char **argv)
                 else
                     fprintf(out, "0, ");
                 fprintf(out, "%luu, ", (unsigned long)m->narg_slots);
+                /* the two trailing zeros are the streamed-body fields: a ROM
+                 * body is resident whole, so its window covers all of it */
                 if (m->exc_len)
-                    fprintf(out, "codes%d + %ld, %u},\n", i,
+                    fprintf(out, "codes%d + %ld, %u, 0, 0, 0, 0},\n", i,
                             (long)(m->exc_table - cl->codes), m->exc_len);
                 else
-                    fprintf(out, "0, 0},\n");
+                    fprintf(out, "0, 0, 0, 0, 0, 0},\n");
             }
             fprintf(out, "};\n");
         }

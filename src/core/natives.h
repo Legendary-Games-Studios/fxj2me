@@ -25,4 +25,26 @@ void natives_add(const jnat_entry *tab, int count);
 int natives_call(vm *v, jthread *t, jclass *oc, const char *name,
                  const char *desc, const jslot *args, jslot *ret);
 
+/* Close every open resource stream. vm_free() calls this so a MIDlet that
+ * leaks a stream cannot hold a storage handle past its launch. */
+void natives_unload(void);
+
+/*--- resource trace -----------------------------------------------------
+ * What the run's asset loads did, for the failure screen: a suite that
+ * swallows a failed load and later dies on the null it left behind shows only
+ * the second failure, so this is the only record of the flash side of it. The
+ * trace outlives vm_free() on purpose: the shell reads it after the attempt
+ * has released the VM. */
+
+void natives_res_clear(void);
+
+/* The most recent open: `name` (up to cap bytes), the entry's size, how many
+ * bytes the MIDlet consumed, and whether the open succeeded. */
+void natives_res_last(char *name, size_t cap, long *size, long *pos,
+                      int *opened);
+
+/* How many opens failed in this run, and the name of the first one. Returns
+ * the count (0 = every open succeeded). */
+int natives_res_failures(char *name, size_t cap);
+
 #endif /* FXJ2ME_NATIVES_H */

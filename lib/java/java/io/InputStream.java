@@ -10,6 +10,18 @@ public abstract class InputStream {
         }
         return len;
     }
+    public int read(byte[] b) throws IOException {
+        return read(b, 0, b.length);
+    }
+    public long skip(long n) throws IOException {
+        long done = 0;
+        while (done < n) {
+            if (read() < 0)
+                break;
+            done++;
+        }
+        return done;
+    }
     public int available() throws IOException { return 0; }
     public void close() throws IOException { }
 }

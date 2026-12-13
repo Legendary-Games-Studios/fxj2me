@@ -58,7 +58,39 @@ typedef struct jmethod {
     /* exception table (Code attribute) */
     const uint8_t *exc_table;
     uint16_t exc_len;     /* number of 8-byte entries */
+
+    /* Streamed class: the bytecode was left in the class file instead of
+     * being copied. code_off is its offset there, code stays NULL until a
+     * frame runs the method, and code_refs counts the frames holding it. */
+    uint32_t code_off;
+    uint16_t code_refs;
+
+    /* Streamed body larger than one window: `code` holds only the bytes at
+     * [code_win, code_win + code_win_len) of the body, and the interpreter
+     * pages another window in when it runs past that. Both are 0 for a body
+     * that is resident whole (ROM image, plain class file, small body), so
+     * CODE_WIN_LEN() is the length of what `code` points at. */
+    uint32_t code_win;
+    uint32_t code_win_len;
 } jmethod;
+
+/* Window used to read a large streamed body: the most bytes of any one method
+ * that are in RAM at a time. 512 B keeps a 12.8 KB obfuscated state machine
+ * down to a twenty-fifth of its size, at about 25 refills per traversal.
+ *
+ * The size is measured, not picked for speed. At the 28 KB heap rung (a 47 KB
+ * block) the C arena could not place a 2,048-byte window next to the metadata
+ * spill and the VM structs while 24 KB of the Java heap was still free, and
+ * the failure screen said why (`t5 +0k h28kf24k`, b5): the 1 KB probe outside
+ * the heap found nothing, so every hole left in the arena was under 1,024
+ * bytes. A 1,288-byte window was denied by the same screen (b6), which that
+ * probe had already predicted. 512 is the first request under what the arena
+ * was measured to hold; if it is denied too, no 512-byte hole exists and the
+ * window has to stop coming out of the arena at all. */
+#define CLASS_CODE_WIN 512u
+
+/* Bytes available at m->code, for every kind of body. */
+#define CODE_WIN_LEN(m) ((m)->code_win_len ? (m)->code_win_len : (m)->code_len)
 
 typedef struct jclass {
     char *name;
@@ -100,6 +132,13 @@ typedef struct jclass {
 
     jref mirror;          /* java/lang/Class instance, lazily created */
 
+    /* Streamed class: bytecode stayed in the class file, which is reopened on
+     * demand with this path. `stored` also says the exception tables were
+     * allocated one by one (see class_free). */
+    char *src_path;
+    struct jmethod *hot_code;   /* streamed method whose code stays cached */
+    bool stored;
+
     bool linked;
     bool initialized;
     bool rom;             /* metadata points into the boot flash image:
@@ -109,7 +148,40 @@ typedef struct jclass {
 /* Parse class bytes (takes ownership of `bytes` via free() on failure or
  * class_free()). */
 int class_parse(uint8_t *bytes, size_t len, jclass **out);
+
+/* Parse a class file without holding it: `in` is pulled forward-only and may
+ * return short reads (0 means end of file). The constant pool, names, field
+ * and method tables are copied out, the bytecode is not — each method records
+ * where it lives and class_load_code() fetches it when a frame runs it. That
+ * keeps a 48 KB class down to ~14 KB of metadata on a 40 KB machine. */
+typedef struct class_in {
+    size_t (*read)(void *ctx, uint8_t *dst, size_t n);
+    void *ctx;
+} class_in;
+int class_parse_stream(class_in *in, size_t len, jclass **out);
+
+/* Load a stored method's bytecode for one frame (refcounted; the last
+ * class_put_code() frees it). Returns FX_OK, FX_ERR_NOTFOUND for a native or
+ * already-in-RAM method with no stored code, or FX_ERR_NOSPACE. */
+int class_load_code(jclass *c, jmethod *m);
+void class_put_code(jclass *c, jmethod *m);
+/* Page the window of a streamed body in so that body offset `off` is
+ * readable at m->code. No-op when the whole body is resident. */
+int class_code_seek(jclass *c, jmethod *m, uint32_t off);
+/* Release this class's stored bodies that no frame is running, so a failed
+ * load can retry against a less fragmented arena. */
+void class_drop_idle_code(jclass *c);
+
 void class_free(jclass *c);
+
+/* Length of the instruction at `code[off]` inside a method body of `len`
+ * bytes; *cpw is 0 (no pool operand), 1 (ldc's byte) or 2 (u2). Returns 0 for
+ * a malformed instruction. Exposed because the constant-pool compactor rewrites
+ * operands by walking methods with exactly these lengths: a mismeasured
+ * instruction silently shifts every later operand, so the arithmetic is
+ * unit-tested rather than only exercised through the compactor. */
+uint32_t class_insn_len(const uint8_t *code, uint32_t len, uint32_t off,
+                        uint32_t *cpw);
 
 /* Resolve super classes and compute field slots/refmasks. `resolve` returns
  * the named class (loading it if needed) or NULL. */

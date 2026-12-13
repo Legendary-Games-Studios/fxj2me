@@ -12,4 +12,13 @@ public final class Class<T> {
     public native boolean isAssignableFrom(Class<?> cls);
     public native T newInstance() throws InstantiationException,
         IllegalAccessException;
+
+    /* Resources are served from the installed suite's unpacked entries, or
+     * from the MIDlet jar when running from one. They are streamed, not
+     * copied into a byte[]: the calculator's heap cannot hold a 20 KB asset. */
+    public java.io.InputStream getResourceAsStream(String name) {
+        if (name == null)
+            return null;
+        return java.io.ResourceInputStream.open(name);
+    }
 }

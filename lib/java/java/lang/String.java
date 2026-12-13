@@ -22,6 +22,46 @@ public final class String {
         this.count = other.count;
     }
 
+    public String(byte[] data) {
+        this(data, 0, data.length);
+    }
+
+    /* Default-charset decode: UTF-8, which is what MIDlet resources and
+     * record data are written in; ASCII is the fast path. */
+    public String(byte[] data, int offset, int count) {
+        char[] out = new char[count];
+        int n = 0, i = offset, end = offset + count;
+        while (i < end) {
+            int b = data[i++] & 0xff;
+            if (b < 0x80) {
+                out[n++] = (char)b;
+            } else if ((b & 0xe0) == 0xc0 && i < end) {
+                out[n++] = (char)(((b & 0x1f) << 6) | (data[i++] & 0x3f));
+            } else if ((b & 0xf0) == 0xe0 && i + 1 < end) {
+                out[n++] = (char)(((b & 0x0f) << 12) |
+                                  ((data[i] & 0x3f) << 6) |
+                                  (data[i + 1] & 0x3f));
+                i += 2;
+            } else if ((b & 0xf8) == 0xf0 && i + 2 < end) {
+                int cp = ((b & 0x07) << 18) | ((data[i] & 0x3f) << 12) |
+                         ((data[i + 1] & 0x3f) << 6) | (data[i + 2] & 0x3f);
+                i += 3;
+                if (cp >= 0x10000) {
+                    cp -= 0x10000;
+                    out[n++] = (char)(0xd800 + (cp >> 10));
+                    out[n++] = (char)(0xdc00 + (cp & 0x3ff));
+                } else {
+                    out[n++] = (char)cp;
+                }
+            } else {
+                out[n++] = '?';
+            }
+        }
+        value = new char[n];
+        System.arraycopy(out, 0, value, 0, n);
+        this.count = n;
+    }
+
     public int length() { return count; }
     public boolean isEmpty() { return count == 0; }
 

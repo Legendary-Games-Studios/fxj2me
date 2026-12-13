@@ -22,7 +22,9 @@ if(NOT HOST_CC)
   message(FATAL_ERROR "gen_bootimg needs a host C compiler (cc/gcc/clang)")
 endif()
 
-file(GLOB_RECURSE BOOT_SOURCES ${LIB_JAVA_DIR}/*.java)
+# CONFIGURE_DEPENDS: without it a new lib/java class never enters boot.jar and
+# the device reports it as missing at run time.
+file(GLOB_RECURSE BOOT_SOURCES CONFIGURE_DEPENDS ${LIB_JAVA_DIR}/*.java)
 set(BOOTIMG_TOOL ${CMAKE_CURRENT_BINARY_DIR}/gen_bootimg-host)
 add_custom_command(
   OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/bootimg.c
@@ -30,20 +32,25 @@ add_custom_command(
           ${LIB_JAVA_DIR} ${CMAKE_CURRENT_BINARY_DIR}/boot
   COMMAND ${HOST_CC} -O2 -I${VM_CORE_DIR} -o ${BOOTIMG_TOOL}
           ${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_bootimg.c
+          ${CMAKE_CURRENT_SOURCE_DIR}/../tools/vfs_stub.c
           ${VM_CORE_DIR}/classfile.c ${VM_CORE_DIR}/jar.c
-          ${VM_CORE_DIR}/inflate.c ${VM_CORE_DIR}/bootimg_null.c
+          ${VM_CORE_DIR}/inflate.c ${VM_CORE_DIR}/ocmem.c
+          ${VM_CORE_DIR}/ocmem_null.c ${VM_CORE_DIR}/bootimg_null.c
   COMMAND ${BOOTIMG_TOOL} ${CMAKE_CURRENT_BINARY_DIR}/boot/boot.jar
           ${CMAKE_CURRENT_BINARY_DIR}/bootimg.c
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/build_boot.py
           ${CMAKE_CURRENT_SOURCE_DIR}/../tools/gen_bootimg.c
+          ${CMAKE_CURRENT_SOURCE_DIR}/../tools/vfs_stub.c
           ${VM_CORE_DIR}/classfile.c ${VM_CORE_DIR}/jar.c
-          ${VM_CORE_DIR}/inflate.c ${VM_CORE_DIR}/bootimg_null.c
+          ${VM_CORE_DIR}/inflate.c ${VM_CORE_DIR}/ocmem.c
+          ${VM_CORE_DIR}/ocmem_null.c ${VM_CORE_DIR}/bootimg_null.c
           ${BOOT_SOURCES}
   COMMENT "Prelinking the boot class library into flash tables")
 
 set(SOURCES
   src/main.c
   src/selftest.c
+  src/ocmem_gint.c
   src/vfs_posix.c
   src/test_jar_blob.c
   ${CMAKE_CURRENT_BINARY_DIR}/bootimg.c
@@ -61,6 +68,8 @@ set(SOURCES
   ${VM_CORE_DIR}/scan.c
   ${VM_CORE_DIR}/ams.c
   ${VM_CORE_DIR}/pkg.c
+  ${VM_CORE_DIR}/ocmem.c
+  ${VM_CORE_DIR}/swap.c
 )
 
 add_executable(fxj2me ${SOURCES})

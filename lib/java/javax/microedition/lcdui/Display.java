@@ -64,8 +64,10 @@ public final class Display {
     public static void requestRepaint(Displayable d) {
         repaintRequested = true;
     }
+    /* Blocking in MIDP: paint now, and hand the launcher a tick. */
     public static void serviceRepaints() {
         repaintRequested = true;
+        Thread.yield();
     }
     public static boolean takeRepaintRequest() {
         boolean r = repaintRequested;

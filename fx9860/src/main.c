@@ -10,7 +10,9 @@
  * All lists are heap-allocated. */
 #include <gint/clock.h>
 #include <gint/display.h>
+#include <gint/hardware.h>
 #include <gint/keyboard.h>
+#include <gint/kmalloc.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,8 +23,11 @@
 #include "jar.h"
 #include "manifest.h"
 #include "midp.h"
+#include "natives.h"
+#include "ocmem.h"
 #include "scan.h"
 #include "selftest.h"
+#include "swap.h"
 #include "vfs.h"
 #include "vm.h"
 
@@ -51,7 +56,12 @@ static int pick_target;             /* cfg field the picker edits */
 static char pick_cur[CFG_MAX_PATH];
 static char pick_names[PICK_MAX][32];
 static int pick_ndirs;
-static char msg_title[24], msg_text[256];
+/* Bumped whenever the fault screen changes, and printed in its footer: a photo
+ * of the screen then says which add-in on the card produced the reading, which
+ * no other part of the screen can tell apart. */
+#define FAULT_TAG "b7"
+
+static char msg_title[24], msg_text[256], msg_note[40];
 static int msg_back;
 
 /*--- drawing helpers ---------------------------------------------------*/
@@ -89,14 +99,25 @@ static void adj_top(int sel, int *top, int count)
         *top = 0;
 }
 
-static void draw_wrapped(const char *s, int y)
+/* ymax is exclusive: the caller may reserve the last row for something else. */
+static void draw_wrapped(const char *s, int y, int ymax)
 {
     char line[32];
     int len = 0;
 
-    while (*s && y < 54) {
+    while (*s && y < ymax) {
         int wl = 0;
-        while (s[wl] && s[wl] != ' ')
+        if (*s == '\n') {               /* a message may ask for its own break */
+            if (len > 0) {
+                line[len] = 0;
+                dprint(1, y, C_BLACK, "%s", line);
+                y += 10;
+                len = 0;
+            }
+            s++;
+            continue;
+        }
+        while (s[wl] && s[wl] != ' ' && s[wl] != '\n')
             wl++;
         if (wl > 20)
             wl = 20;                    /* hard-break very long words */
@@ -114,17 +135,99 @@ static void draw_wrapped(const char *s, int y)
         while (*s == ' ')
             s++;
     }
-    if (len > 0 && y < 54) {
+    if (len > 0 && y < ymax) {
         line[len] = 0;
         dprint(1, y, C_BLACK, "%s", line);
     }
 }
 
+/* The VM names exceptions fully qualified, and "java.lang." is half a line on
+ * a 21-column screen: show the class alone. */
+static const char *msg_short(const char *s)
+{
+    return strncmp(s, "java.lang.", 10) == 0 ? s + 10 : s;
+}
+
+/* What the attempt's first raise was, whatever became of it: a suite that
+ * swallows a load failure and later dies on the null it left behind shows only
+ * the second failure, which is never the one worth fixing. */
+typedef struct {
+    char exc[24];       /* class name, last segment ("OutOfMemoryError") */
+    char where[32];     /* "Class.method+pc", or "" when unknown */
+} fault_origin;
+
+/* 21 columns: the names that matter on this screen do not fit whole. */
+static const char *exc_short_name(const char *n)
+{
+    if (strcmp(n, "OutOfMemoryError") == 0)               return "OOM";
+    if (strcmp(n, "NullPointerException") == 0)           return "NPE";
+    if (strcmp(n, "IllegalArgumentException") == 0)       return "IAE";
+    if (strcmp(n, "IllegalStateException") == 0)          return "ISE";
+    if (strcmp(n, "ArrayIndexOutOfBoundsException") == 0) return "AIOOBE";
+    if (strcmp(n, "StringIndexOutOfBoundsException") == 0) return "SIOOBE";
+    if (strcmp(n, "IndexOutOfBoundsException") == 0)      return "IOOBE";
+    if (strcmp(n, "ClassCastException") == 0)             return "CCE";
+    if (strcmp(n, "IOException") == 0)                    return "IOE";
+    return n;
+}
+
 static void set_msg(const char *title, const char *text, int back)
 {
     snprintf(msg_title, sizeof msg_title, "%s", title);
-    snprintf(msg_text, sizeof msg_text, "%s", text);
+    snprintf(msg_text, sizeof msg_text, "%s", msg_short(text));
+    msg_note[0] = 0;
     msg_back = back;
+}
+
+/* How much RAM the OS hands over, versus its largest single run. The Java
+ * heap must be one run (references are offsets), so the largest run caps it —
+ * but a total far above the largest run means the OS is fragmenting, which is
+ * a different problem from the block being small. Probe before the VM is
+ * resident and hand every chunk straight back. */
+#define PROBE_MAX 64
+static size_t probe_total_free(size_t chunk)
+{
+    void *p[PROBE_MAX];
+    size_t n = 0, total;
+
+    while (n < PROBE_MAX) {
+        p[n] = malloc(chunk);
+        if (!p[n])
+            break;
+        n++;
+    }
+    total = n * chunk;
+    while (n > 0)
+        free(p[--n]);
+    return total;
+}
+
+/* A failure screen carries the numbers the next report needs: the block the
+ * probe measured, what the Java heap had left, and how much RAM was there
+ * before the VM took any. "Out of memory" alone cannot say whether the suite
+ * was a few bytes short or a whole level short, and the calculator is the
+ * only machine that can answer it. The total goes in the title: the message
+ * area has one spare row and the exception needs the rest. */
+/* A title token is added whole or not at all: half of " oom" says nothing and
+ * spends columns the screen does not have. */
+static void msg_title_add(const char *s)
+{
+    size_t a = strlen(msg_title), b = strlen(s);
+
+    if (a + b < sizeof msg_title)
+        memcpy(msg_title + a, s, b + 1);
+}
+
+static void msg_add_heap(size_t heap_size, size_t heap_free, size_t other,
+                         int attempt)
+{
+    /* One row is 21 columns and the note row now carries the run's first raise,
+     * so the numbers share the title: t = rung, +k = what the OS would still
+     * hand over outside the Java heap (several k means the heap's share ran
+     * out, not the machine), h/f = heap and free in k. */
+    snprintf(msg_title, sizeof msg_title, "t%d +%uk h%ukf%uk", attempt,
+             (unsigned)(other >> 10), (unsigned)(heap_size >> 10),
+             (unsigned)(heap_free >> 10));
 }
 
 /*--- path helpers ------------------------------------------------------*/
@@ -211,14 +314,200 @@ static int restore_lists(void)
     return (items && suites) ? 0 : -1;
 }
 
+/* One key event into the MIDlet (shared by the pump loop and app_tick). */
+static int app_key_event(key_event_t ev)
+{
+    int code = map_key(ev.key);
+    int r = FX_OK;
+
+    if (ev.type == KEYEV_DOWN) {
+        if (ev.key >= KEY_F1 && ev.key <= KEY_F6)
+            r = midp_softkey(ev.key - KEY_F1);
+        else if (code)
+            r = midp_key(code, MIDP_KEY_DOWN);
+    } else if (ev.type == KEYEV_UP && code) {
+        r = midp_key(code, MIDP_KEY_UP);
+    }
+    return r;
+}
+
+/* System tick run from inside the MIDlet's own thread (Thread.sleep/yield).
+ * A game loop never returns to the pump, so this is where the keypad, the
+ * screen and the frame rate are serviced. */
+static int app_tick(long ms)
+{
+    static unsigned last_gen = ~0u;
+    key_event_t ev = pollevent();
+    const uint8_t *f;
+    unsigned gen;
+    int r;
+
+    if (ev.type == KEYEV_DOWN && ev.key == KEY_EXIT)
+        return midp_abort("Stopped.");
+    r = app_key_event(ev);
+    if (r != FX_OK)
+        return r;
+    if (midp_finished())
+        return FX_OK;
+    gen = midp_frame_gen();
+    if (gen != last_gen) {                /* present only real frames */
+        f = midp_frame();
+        if (f) {
+            memcpy(gint_vram, f, MIDP_FRAME_SIZE);
+            dupdate();
+        }
+        last_gen = gen;
+    }
+    /* The MIDlet asked for this delay; pacing is its business, not ours. */
+    if (ms > 0)
+        sleep_ms(ms > 200 ? 200 : ms);
+    return FX_OK;
+}
+
+/* A memory fault is worth another launch with a bigger Java heap: attempt 1
+ * splits the largest free block evenly, and a suite that keeps its level
+ * arrays in RAM at once needs more than its half, while its classes load
+ * lazily and cost nothing until they are used. Anything else is a real fault
+ * and retrying it would only repeat the same seconds of startup -- except a
+ * run that saw an OutOfMemoryError and caught it: Asphalt's font loader runs
+ * the even split dry (a 260-byte byte[] with 196 bytes free, `c.c()V+183`),
+ * the suite swallows the error, and the next text screen dies with a
+ * NullPointerException because the glyph table was never built. That NPE is
+ * not a real fault, so the attempt's `oom_seen` also counts as memory. The
+ * heavier signal is `alloc_fail`: the heap itself came back empty, even if the
+ * suite turned that into an NPE or an IOException without raising the error.
+ * A retry only costs the next few seconds of startup, and a healthy run never
+ * records one. */
+static int mem_fail(const char *err)
+{
+    return strstr(err, "emory") != NULL        /* OutOfMemory, out of memory */
+        || strstr(err, "loading class") != NULL
+        || strstr(err, "method code") != NULL;
+}
+
+/* One launch: carve a Java heap from `pct` percent of the largest free block,
+ * pump the MIDlet, then release everything. Returns FX_OK when the MIDlet
+ * finished or the user pressed EXIT; *heap_size and *heap_free report what the
+ * attempt ran with, for the failure screen. */
+static int run_attempt(const char *path, const midlet_info *info, unsigned pct,
+                       size_t keep, size_t *heap_size, size_t *heap_free,
+                       size_t *free_other, int *oom_seen,
+                       unsigned *alloc_fail, fault_origin *was)
+{
+    void *java_heap = NULL;
+    size_t size = 0;
+    vm *V = calloc(1, sizeof *V);
+    jthread *T = calloc(1, sizeof *T);
+    int inited = 0, r = FX_ERR;
+
+    *heap_size = *heap_free = *free_other = 0;
+    if (oom_seen)
+        *oom_seen = 0;
+    if (alloc_fail)
+        *alloc_fail = 0;
+    if (was) {
+        was->exc[0] = 0;
+        was->where[0] = 0;
+    }
+    if (!V || !T)
+        goto out;
+    /* A fresh extent table per attempt; the previous heap's arrays are gone
+     * with the heap, so their extents are dead. */
+    swap_reset();
+    natives_res_clear();         /* the trace is this attempt's, not the last */
+    java_heap = pct ? probe_share(&size, pct) : probe_reserve(&size, keep);
+    if (!java_heap || size < 4 * 1024)
+        goto out;
+    if (vm_init(V, java_heap, size, NULL, NULL) != FX_OK)
+        goto out;
+    inited = 1;
+    snprintf(V->app_dir, sizeof V->app_dir, "%s", path);  /* classes from flash */
+    memset(T, 0, sizeof *T);
+    T->vm = V;
+    V->thread = T;
+
+    r = midp_start(V, T, info);
+    if (r == FX_OK) {
+        midp_set_service(app_tick);
+        for (;;) {
+            key_event_t ev = pollevent();
+
+            if (ev.type == KEYEV_DOWN && ev.key == KEY_EXIT)
+                break;
+            r = app_key_event(ev);
+            if (r == FX_OK)
+                r = midp_poll();
+            if (r != FX_OK)
+                break;
+            if (midp_finished())
+                break;
+
+            {
+                const uint8_t *f = midp_frame();
+                if (f)
+                    memcpy(gint_vram, f, MIDP_FRAME_SIZE);
+            }
+            dupdate();
+            sleep_ms(16);                  /* cap the pump at ~60 fps */
+        }
+        midp_set_service(NULL);
+        midp_stop();
+    }
+out:
+    if (inited) {
+        *heap_size = size;
+        *heap_free = heap_free_bytes(&V->heap);
+        if (oom_seen)
+            *oom_seen = V->oom_seen;
+        if (alloc_fail)
+            *alloc_fail = V->alloc_fail;
+        if (was) {
+            snprintf(was->exc, sizeof was->exc, "%s", V->first_exc);
+            snprintf(was->where, sizeof was->where, "%s", V->first_where);
+        }
+        if (r != FX_OK)     /* fault time, before the heap goes back: probed
+                             * here, where fragmenting costs nothing. 512-byte
+                             * chunks, the code window's size: b5/b6 reported
+                             * `+0k` for 1 KB chunks while the arena had to hold
+                             * a window, and the finer probe says whether any
+                             * hole of window size is left at all. */
+            *free_other = probe_total_free(512);
+        vm_free(V);
+    }
+    free(T);
+    free(V);
+    free(java_heap);
+    return r;
+}
+
 static int run_screen(const char *path, const midlet_info *info,
                       const char *name)
 {
-    void *java_heap = NULL;
-    size_t heap_size = 0;
-    vm *V = NULL;
-    jthread *T = NULL;
+    /* Attempt 1 is the even split every verified suite runs in. Attempt 2
+     * leans on the objects; attempt 3 hands them the whole block bar the
+     * class need measured at the previous fault (Asphalt: ~10k — at 8.7k of
+     * headroom it failed loading class c with 32k of its heap untouched).
+     *
+     * The last two rungs differ by 1 KB because that is the width of the
+     * class-loading frontier once metadata is on-chip: on the host model of
+     * this machine, a 47 KB block loads Asphalt at a 28 KB heap and is one
+     * code window short at 29 KB. On this unit `block - 18 KB` lands on 29 KB
+     * (the device reported `heap 29k free 25k` failing to load class c), so
+     * the 19 KB rung is the one that gets in — and `block - 19 KB` denied a
+     * 1,288-byte window as well (b6), which is why the window is 512 B now. */
+    static const struct { unsigned pct; size_t keep; } heap_try[] = {
+        { 50, 0 },
+        { 68, 0 },
+        { 0, 12 * 1024 },
+        { 0, 18 * 1024 },            /* class metadata measured over 12k */
+        { 0, 19 * 1024 },            /* 1 KB more arena: the loading frontier */
+    };
+    size_t heap_size = 0, heap_free = 0, free_other = 0;
+    int oom_seen = 0;
+    unsigned alloc_fail = 0;
+    fault_origin was = { "", "" };
     int next = SCR_SUITE;
+    int attempt = 0, i, r = FX_OK;
 
     dclear(C_WHITE);
     draw_title("Run");
@@ -239,80 +528,87 @@ static int run_screen(const char *path, const midlet_info *info,
     }
     drop_lists();             /* the VM gets every byte the lists were using */
 
-    /* calloc: out: calls vm_free(V) even when vm_init never ran */
-    V = calloc(1, sizeof *V);
-    T = calloc(1, sizeof *T);
-    if (!V || !T) {
-        set_msg("Run", "Out of memory (VM).", SCR_SUITE);
-        next = SCR_MSG;       /* failures must land on the message screen */
-        goto out;
-    }
-    /* Only the VM structs are resident at this point; the probe measures
-     * what the Java heap can have. */
-    /* A MIDlet's own classes cost ~17k of metadata on the stock OS (pool,
-     * bytecode, names, with boot-library text shared from flash); give class
-     * loading that much and the rest to objects. */
-    java_heap = probe_largest(&heap_size, 20 * 1024 + 512);
-    if (!java_heap || heap_size < 4 * 1024) {
-        set_msg("Run", "Out of memory (Java heap).", SCR_SUITE);
-        next = SCR_MSG;       /* failures must land on the message screen */
-        goto out;
-    }
+    for (i = 0; i < (int)(sizeof heap_try / sizeof heap_try[0]); i++) {
+        size_t hs = 0, hf = 0, fo = 0;
 
-    if (vm_init(V, java_heap, heap_size, NULL, NULL) != FX_OK) {
-        set_msg("Run", "VM init failed.", SCR_SUITE);
-        next = SCR_MSG;       /* failures must land on the message screen */
-        goto out;
-    }
-    snprintf(V->app_dir, sizeof V->app_dir, "%s", path);  /* classes from flash */
-    memset(T, 0, sizeof *T);
-    T->vm = V;
-    V->thread = T;
-
-    if (midp_start(V, T, info) != FX_OK) {
-        set_msg("Run", midp_error(), SCR_SUITE);
-        next = SCR_MSG;       /* failures must land on the message screen */
-        goto out;
-    }
-
-    for (;;) {
-        key_event_t ev = pollevent();
-        int r = FX_OK;
-        int code = map_key(ev.key);
-
-        if (ev.type == KEYEV_DOWN) {
-            if (ev.key == KEY_EXIT)
-                break;
-            if (ev.key >= KEY_F1 && ev.key <= KEY_F6)
-                r = midp_softkey(ev.key - KEY_F1);
-            else if (code)
-                r = midp_key(code, MIDP_KEY_DOWN);
-        } else if (ev.type == KEYEV_UP && code) {
-            r = midp_key(code, MIDP_KEY_UP);
+        attempt = i + 1;
+        if (i > 0) {
+            dclear(C_WHITE);
+            draw_title("Run");
+            dprint(1, 14, C_BLACK, "Retry %d: more heap", attempt);
+            dupdate();
         }
-
+        r = run_attempt(path, info, heap_try[i].pct, heap_try[i].keep,
+                        &hs, &hf, &fo, &oom_seen, &alloc_fail, &was);
         if (r == FX_OK)
-            r = midp_poll();
-        if (r != FX_OK) {
-            set_msg("Run", midp_error(), SCR_SUITE);
-            next = SCR_MSG;
             break;
-        }
-        if (midp_finished())
-            break;
-
-        memcpy(gint_vram, midp_frame(), MIDP_FRAME_SIZE);
-        dupdate();
-        sleep_ms(16);                  /* cap the pump at ~60 fps */
+        heap_size = hs;
+        heap_free = hf;
+        free_other = fo;
+        if (!mem_fail(midp_error()) && !oom_seen && !alloc_fail)
+            break;                  /* a real fault: retrying cannot help */
     }
-    midp_stop();
+    if (r != FX_OK) {
+        set_msg("Run", midp_error()[0] ? midp_error()
+                                       : "Out of memory (Java heap).",
+                SCR_SUITE);
+        msg_add_heap(heap_size, heap_free, free_other, attempt);
+        /* The heap line is one full row: "heap 22k free 9k af1 sw3k" is 26
+         * columns on a 21-column screen, and draw_wrapped drops what does not
+         * fit without saying so. The retry evidence goes in the title instead,
+         * where a full row is free: "t2 +28k h29kf4k af1" is 21.
+         *
+         * The asset trace comes first, because it is the only row that can
+         * say whether a suite's own loader ever got its data: "V7/7" is the
+         * last resource opened (first letter of its name, KB it consumed of
+         * KB it holds), "V!2" means two opens failed, the first named V. A
+         * run with no open at all shows "-". When the token is present the
+         * flags after it may not fit; the note row carries the first raise, so
+         * a swallowed OOM is not lost with them. */
+        {
+            char tok[16];
+            char rn[24], fn[24];
+            long rsz = 0, rpos = 0;
+            int rok = 0, rfail;
 
-out:
-    if (V)
-        vm_free(V);
-    free(T);
-    free(V);
-    free(java_heap);
+            rfail = natives_res_failures(fn, sizeof fn);
+            natives_res_last(rn, sizeof rn, &rsz, &rpos, &rok);
+            if (rfail > 0)
+                snprintf(tok, sizeof tok, " %c!%d", fn[0] ? fn[0] : '?',
+                         rfail);
+            else if (!rn[0])
+                snprintf(tok, sizeof tok, " -");
+            else if (rok)
+                snprintf(tok, sizeof tok, " %c%ld/%ld", rn[0],
+                         (rpos + 1023) / 1024, (rsz + 1023) / 1024);
+            else
+                snprintf(tok, sizeof tok, " %c!", rn[0]);
+            msg_title_add(tok);
+            if (oom_seen) {         /* the message may be a caught OOM's echo */
+                msg_title_add(" oom");
+            } else if (alloc_fail) { /* heap ran dry without an OOM reaching Java */
+                snprintf(tok, sizeof tok, " af%u", alloc_fail);
+                msg_title_add(tok);
+            }
+            if (swap_used()) {      /* how much lived in the swap file */
+                snprintf(tok, sizeof tok, " sw%uk",
+                         (unsigned)(swap_used() >> 10));
+                msg_title_add(tok);
+            }
+            /* The first raise of the run, in the title as well as the note
+             * row: that row is one line of a photo and it is the only record
+             * of an exception the suite swallowed. " w-" means the run never
+             * raised anything at all before the line above. */
+            snprintf(tok, sizeof tok, " w%s",
+                     was.exc[0] ? exc_short_name(was.exc) : "-");
+            msg_title_add(tok);
+        }
+        if (was.exc[0]) {           /* what failed before the line above */
+            snprintf(msg_note, sizeof msg_note, "was %s %s",
+                     exc_short_name(was.exc), was.where);
+        }
+        next = SCR_MSG;             /* failures must land on the message screen */
+    }
     if (restore_lists() != 0) {
         set_msg("Run", "Out of memory (lists).", SCR_QUIT);
         next = SCR_MSG;             /* cannot show the lists again */
@@ -321,6 +617,47 @@ out:
 }
 
 /*--- screens -----------------------------------------------------------*/
+
+/* The machine's own answer to "how much RAM is here": the MPU gint detected,
+ * the userspace RAM it reports, and the total malloc() hands over in 4 KB
+ * pieces. The MPU id says which family the window size comes from: 1 is the
+ * SH7337 and 3 the SH7355 (SH3, 8 KB window), 2 is the SH7305 (SH-4A, 32 KB
+ * window — the id this unit reports), and 4 is the SH7724, which gint's
+ * hardware.h documents as unused by any calculator. The second line is
+ * gint's own arena, `_uram` (its name, from gint's kernel.c): on SH4 it is the
+ * default arena and spans `euram`..`uram_end`, where `uram_end` deducts an 8 KB
+ * stack reserve (14 KB if the machine's filesystem is Fugue) plus 0x1100 for
+ * VBR. So a 32 KB window yields only ~8-14 KB here, not 26 KB. Measured
+ * once, on the menu, before the shell has allocated anything. */
+static void draw_ram_line(void)
+{
+    static unsigned total_kb, arena_kb, arena_free_kb;
+
+    if (!total_kb) {
+        kmalloc_arena_t *a = kmalloc_get_arena("_uram");
+        size_t sz = 0;
+        void *p;
+
+        /* The arena is measured first: the chunked total below leaves it
+         * fragmented, so probing it afterwards reports a meaningless 1k. */
+        if (a) {
+            arena_kb = (unsigned)(((char *)a->end - (char *)a->start) >> 10);
+            p = kmalloc_max(&sz, "_uram");
+            arena_free_kb = (unsigned)(sz >> 10);
+            if (p)
+                kfree(p);
+        }
+        total_kb = (unsigned)(probe_total_free(4096) >> 10);
+    }
+    dprint(1, 34, C_BLACK, "mpu%u u%u s%uk", (unsigned)gint[HWMPU],
+           (unsigned)(gint[HWURAM] & ~HW_LOADED), total_kb);
+    /* o<used>/<capacity>: the on-chip metadata pool in KB (class metadata
+     * lives here, not in the OS heap). x<n>: corrupted canary words beside
+     * each pool, which must stay 0 — the OS shares this chip. */
+    dprint(1, 44, C_BLACK, "g%u f%u o%u/%u x%u", arena_kb, arena_free_kb,
+           (unsigned)(ocmem_used() >> 10), (unsigned)(ocmem_capacity() >> 10),
+           ocmem_check());
+}
 
 static int menu_screen(void)
 {
@@ -332,6 +669,7 @@ static int menu_screen(void)
         draw_title("fxj2me");
         draw_row(ROW_Y0, "Play", sel == 0);
         draw_row(ROW_Y0 + ROW_PITCH, "Settings", sel == 1);
+        draw_ram_line();
         draw_footer("[EXE] open");
         dupdate();
 
@@ -561,8 +899,9 @@ static int scan_screen(void)
             else if (ev.key == KEY_F1)
                 done = 1;               /* rescan */
             else if (ev.key == KEY_EXE && list.count > 0) {
-                char jad[96], err[AMS_ERR_MAX];
+                char src[96], jad[96], err[AMS_ERR_MAX];
                 const char *jp = NULL;
+                int ok;
 
                 dclear(C_WHITE);
                 draw_title("Installing");
@@ -570,10 +909,21 @@ static int scan_screen(void)
                 dprint(1, 26, C_BLACK, "validating suite");
                 dupdate();
 
-                if (find_jad(jad, (long)sizeof jad, items[sel].path))
+                /* The path must outlive the lists: unpacking gets their RAM
+                 * (~11k, the size of the class-load headroom). */
+                snprintf(src, sizeof src, "%s", items[sel].path);
+                if (find_jad(jad, (long)sizeof jad, src))
                     jp = jad;
-                if (ams_install(items[sel].path, jp, cfg.suites_dir, NULL,
-                                err, sizeof err) == FX_OK)
+                drop_lists();
+                ok = ams_install(src, jp, cfg.suites_dir, NULL, err,
+                                 sizeof err);
+                if (restore_lists() != 0) {
+                    set_msg("Install", ok == FX_OK ? "Suite installed."
+                                                   : "Install failed.",
+                            SCR_MENU);
+                    return SCR_MSG;
+                }
+                if (ok == FX_OK)
                     set_msg("Install", "Suite installed.", SCR_PLAY);
                 else
                     set_msg("Install", err[0] ? err : "Install failed.",
@@ -717,8 +1067,14 @@ static int msg_screen(void)
     for (;;) {
         dclear(C_WHITE);
         draw_title(msg_title);
-        draw_wrapped(msg_text, 14);
-        draw_footer("[EXIT] back");
+        draw_wrapped(msg_text, 14, msg_note[0] ? 44 : 54);
+        if (msg_note[0])
+            draw_wrapped(msg_note, 44, 54);
+        {
+            char foot[24];
+            snprintf(foot, sizeof foot, "[EXIT] back %s", FAULT_TAG);
+            draw_footer(foot);
+        }
         dupdate();
         if (getkey().key == KEY_EXIT)
             return msg_back;
@@ -733,6 +1089,10 @@ int main(void)
 
     cfg_load(&cfg);
 
+    /* The swap file outlives a single run but not the session: anything left
+     * here is from a crash, so swap_begin() removes it first. */
+    swap_begin(SWAP_PATH);
+
     items = malloc(MAX_ITEMS * sizeof *items);
     suites = malloc(MAX_ITEMS * sizeof *suites);
     if (!items || !suites) {
@@ -743,6 +1103,7 @@ int main(void)
         dupdate();
         while (getkey().key != KEY_EXIT)
             ;
+        swap_end();
         return 1;
     }
 
@@ -755,7 +1116,11 @@ int main(void)
         case SCR_SETTINGS: screen = settings_screen(); break;
         case SCR_PICKER:   screen = picker_screen(); break;
         case SCR_MSG:      screen = msg_screen(); break;
-        default:           free(items); free(suites); return 0;
+        default:
+            swap_end();
+            free(items);
+            free(suites);
+            return 0;
         }
     }
 }

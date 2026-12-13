@@ -3,6 +3,7 @@
 #include "scan.h"
 #include "vfs.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,20 +19,6 @@ static int read_full(vfs_file *f, void *dst, long n)
         if (r <= 0)
             return -1;
         got += r;
-    }
-    return 0;
-}
-
-static int write_full(vfs_file *f, const void *src, long n)
-{
-    const uint8_t *p = src;
-    long done = 0;
-
-    while (done < n) {
-        long w = vfs_write(f, p + done, n - done);
-        if (w <= 0)
-            return -1;
-        done += w;
     }
     return 0;
 }
@@ -57,46 +44,66 @@ static int entry_path(char *dst, size_t cap, const char *dir, const char *name)
     return path_join(dst, (long)cap, dir, file);
 }
 
-int pkg_build(const jar *j, const char *dir)
+int pkg_path(char *dst, size_t cap, const char *dir, const char *name)
 {
+    return entry_path(dst, cap, dir, name);
+}
+
+int pkg_build(const jar *j, const char *dir, char *err, size_t errcap)
+{
+    uint8_t window[512];
     int i;
 
+    if (err && errcap)
+        err[0] = 0;
     if (!j || !dir)
         return -1;
 
     for (i = 0; i < j->nentries; i++) {
         const zip_entry *e = &j->entries[i];
-        uint8_t *buf;
         vfs_file *f;
         char path[160];
-        size_t got = 0;
-        int ok = 0;
+        int st;
 
         if (e->name[0] == 0 || e->name[strlen(e->name) - 1] == '/')
             continue;                   /* directories have no content */
         if (e->usize == 0)
             continue;
-        if (entry_path(path, sizeof path, dir, e->name) != 0)
-            return -1;
-
-        buf = malloc(e->usize);
-        if (!buf)
-            return -1;
-        if (jar_extract(j, i, buf, e->usize, &got) != FX_OK ||
-            got != e->usize) {
-            free(buf);                  /* corrupt entry: refuse the package */
+        if (entry_path(path, sizeof path, dir, e->name) != 0) {
+            if (err && errcap)
+                snprintf(err, errcap, "name too long: %.40s", e->name);
             return -1;
         }
 
         vfs_remove(path);
         f = vfs_open(path, 1);
-        if (f) {
-            ok = write_full(f, buf, (long)got) == 0;
-            vfs_close(f);
+        if (!f) {
+            if (err && errcap)
+                snprintf(err, errcap, "cannot write: %.40s", e->name);
+            return -1;
         }
-        free(buf);
-        if (!ok) {
+        /* Stream the entry out: a stored one costs the window above, a
+         * deflated one its unpacked size. */
+        st = jar_extract_to(j, i, f, window, sizeof window);
+        vfs_close(f);
+        if (st != FX_OK) {
             vfs_remove(path);
+            if (err && errcap) {
+                if (st == FX_ERR_NOSPACE) {
+                    /* Report what the unpacker actually needs: a stored entry
+                     * its size, a deflated one its back-reference window. */
+                    unsigned long need = e->usize;
+
+                    if (e->method == 8)
+                        need = (e->usize < JAR_WINDOW ? e->usize
+                                                      : JAR_WINDOW) + JAR_FLUSH;
+                    snprintf(err, errcap, "no RAM for %.28s (needs %luK)",
+                             e->name, (need + 1023) / 1024);
+                } else if (st == FX_ERR_FORMAT)
+                    snprintf(err, errcap, "bad entry: %.40s", e->name);
+                else
+                    snprintf(err, errcap, "write failed: %.40s", e->name);
+            }
             return -1;
         }
     }
@@ -134,6 +141,24 @@ long pkg_read(const char *dir, const char *name, void *dst, size_t cap)
     n = read_full(f, dst, (long)size) == 0 ? (long)size : -2;
     vfs_close(f);
     return n;
+}
+
+int pkg_open_entry(const char *dir, const char *name, struct vfs_file **f,
+                   size_t *len, char *path, size_t pathcap)
+{
+    uint32_t size = 0;
+
+    if (!dir || !f || !len || !path)
+        return -1;
+    if (entry_path(path, pathcap, dir, name) != 0)
+        return -1;
+    if (vfs_stat(path, NULL, &size) != 0 || size == 0)
+        return -1;
+    *f = vfs_open(path, 0);
+    if (!*f)
+        return -1;
+    *len = size;
+    return 0;
 }
 
 int pkg_extract(const char *dir, const char *name, uint8_t **buf, size_t *len)

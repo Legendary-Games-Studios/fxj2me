@@ -6,6 +6,8 @@
 #include "vm.h"
 #include "natives.h"
 #include "romclass.h"
+#include "swap.h"
+#include "vfs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,13 +73,42 @@ static int class_from_jar(jar *j, const char *ename, uint8_t **buf,
     return FX_OK;
 }
 
-/* Read one class out of the installed-suite package: it is its own file in
- * storage, so only this class's copy is allocated and no jar image (nor any
- * seek into one) is involved. */
-static int class_from_pkg(const char *dir, const char *ename, uint8_t **buf,
-                          size_t *len)
+/* Stream one class out of the installed-suite package: it is its own file in
+ * storage, so the file is read forward in blocks while the metadata is built,
+ * and its path is kept for the bytecode frames ask for later. Nothing here is
+ * ever as large as the class file. */
+static size_t pkg_class_read(void *ctx, uint8_t *dst, size_t n)
 {
-    return pkg_extract(dir, ename, buf, len);
+    long r = vfs_read((vfs_file *)ctx, dst, (long)n);
+
+    return r > 0 ? (size_t)r : 0;
+}
+
+static int class_from_pkg(const char *dir, const char *ename, jclass **out)
+{
+    char path[160];
+    vfs_file *f = NULL;
+    size_t len = 0;
+    class_in in;
+    int st;
+
+    *out = NULL;
+    if (pkg_open_entry(dir, ename, &f, &len, path, sizeof path) != 0)
+        return FX_ERR_NOTFOUND;
+    in.read = pkg_class_read;
+    in.ctx = f;
+    st = class_parse_stream(&in, len, out);
+    vfs_close(f);
+    if (st != FX_OK)
+        return st;
+    (*out)->src_path = malloc(strlen(path) + 1);
+    if (!(*out)->src_path) {
+        class_free(*out);
+        *out = NULL;
+        return FX_ERR_NOSPACE;
+    }
+    strcpy((*out)->src_path, path);
+    return FX_OK;
 }
 
 jclass *vm_load_class(vm *v, const char *name)
@@ -132,36 +163,61 @@ jclass *vm_load_class(vm *v, const char *name)
      * say so — "missing" alone sends debugging down the wrong path. */
     {
         int rb = class_from_jar(v->boot, ename, &buf, &len);
-        int ra = FX_ERR_NOTFOUND;
+        int rp = FX_ERR_NOTFOUND;
 
-        if (rb != FX_OK && v->app_dir[0])
-            ra = class_from_pkg(v->app_dir, ename, &buf, &len);
-        if (rb != FX_OK && ra == FX_ERR_NOTFOUND)
-            ra = class_from_jar(v->app, ename, &buf, &len);
-        if (rb != FX_OK && ra != FX_OK) {
-            int r = ra != FX_ERR_NOTFOUND ? ra : rb;
-            if (r == FX_ERR_NOSPACE)
-                snprintf(v->errbuf, sizeof v->errbuf,
-                         "out of memory loading class: %.110s", name);
-            else if (r == FX_ERR_FORMAT)
-                snprintf(v->errbuf, sizeof v->errbuf,
-                         "unreadable class entry (bad jar?): %.110s", name);
-            else
-                snprintf(v->errbuf, sizeof v->errbuf, "missing class: %.120s",
-                         name);
-            return NULL;
-        }
-    }
-    {
-        int rp = class_parse(buf, len, &cl);
-        if (rp != FX_OK) {
-            if (rp == FX_ERR_NOSPACE)
-                snprintf(v->errbuf, sizeof v->errbuf,
-                         "out of memory loading class: %.110s", name);
-            else
-                snprintf(v->errbuf, sizeof v->errbuf,
-                         "bad class file: %.120s", name);
-            return NULL;                   /* class_parse freed buf */
+        if (rb == FX_OK) {
+            rp = class_parse(buf, len, &cl);
+            if (rp != FX_OK) {
+                if (rp == FX_ERR_NOSPACE)
+                    snprintf(v->errbuf, sizeof v->errbuf,
+                             "out of memory loading class: %.110s", name);
+                else
+                    snprintf(v->errbuf, sizeof v->errbuf,
+                             "bad class file: %.120s", name);
+                return NULL;               /* class_parse freed buf */
+            }
+        } else {
+            /* Installed suite: parse straight out of the class file. */
+            if (v->app_dir[0])
+                rp = class_from_pkg(v->app_dir, ename, &cl);
+            if (rp == FX_ERR_NOSPACE || rp == FX_ERR_FORMAT) {
+                if (rp == FX_ERR_NOSPACE)
+                    snprintf(v->errbuf, sizeof v->errbuf,
+                             "out of memory loading class: %.110s", name);
+                else
+                    snprintf(v->errbuf, sizeof v->errbuf,
+                             "bad class file: %.120s", name);
+                return NULL;
+            }
+            if (rp != FX_OK) {
+                int ra = class_from_jar(v->app, ename, &buf, &len);
+
+                if (ra == FX_ERR_NOSPACE) {
+                    snprintf(v->errbuf, sizeof v->errbuf,
+                             "out of memory loading class: %.110s", name);
+                    return NULL;
+                }
+                if (ra != FX_OK) {
+                    if (ra == FX_ERR_FORMAT)
+                        snprintf(v->errbuf, sizeof v->errbuf,
+                                 "unreadable class entry (bad jar?): %.110s",
+                                 name);
+                    else
+                        snprintf(v->errbuf, sizeof v->errbuf,
+                                 "missing class: %.120s", name);
+                    return NULL;
+                }
+                rp = class_parse(buf, len, &cl);
+                if (rp != FX_OK) {
+                    if (rp == FX_ERR_NOSPACE)
+                        snprintf(v->errbuf, sizeof v->errbuf,
+                                 "out of memory loading class: %.110s", name);
+                    else
+                        snprintf(v->errbuf, sizeof v->errbuf,
+                                 "bad class file: %.120s", name);
+                    return NULL;
+                }
+            }
         }
     }
     v->errbuf[0] = 0;                      /* fresh chain for link errors */
@@ -187,6 +243,7 @@ void vm_free(vm *v)
     int i;
     if (!v)
         return;
+    natives_unload();               /* release any open resource streams */
     for (i = 0; i < v->nclasses; i++)
         class_free(v->classes[i]);
     v->nclasses = 0;
@@ -221,23 +278,117 @@ static void vm_mark_roots(jheap *h, void *ud)
     }
     for (i = 0; i < v->ninterns; i++)
         heap_mark(h, v->interns[i]);
+    for (i = 0; i < v->nalloc_roots; i++)
+        heap_mark(h, v->alloc_roots[i]);
     heap_mark(h, v->tmp[0]);
     heap_mark(h, v->tmp[1]);
     if (v->thread)
         heap_mark(h, v->thread->exception);
 }
 
-jref vm_alloc(vm *v, size_t bytes, jclass *cls, uint32_t flags,
-              uint32_t aux)
+/* Primitive array bodies below this size stay in RAM even under pressure:
+ * the round trip would cost a page fault for every few hundred bytes, and it
+ * keeps small buffers (including the 1 KB screen) out of the file. */
+#define VM_SWAP_MIN 1024u
+
+/* Out of heap: keep the array header in RAM and its body in the swap file. */
+static jref alloc_swapped(vm *v, size_t bytes, uint32_t aux)
+{
+    uint32_t esize = aux ? (uint32_t)(bytes / aux) : 0;
+    jref r;
+    jblk *b;
+    long off;
+
+    if (esize == 0 || esize > 255)
+        return JREF_NULL;
+    r = heap_alloc(&v->heap, sizeof(uint32_t), NULL, JBLK_ARRAY, aux);
+    if (r == JREF_NULL)
+        return JREF_NULL;
+    off = swap_alloc(bytes);
+    if (off < 0) {
+        heap_free(&v->heap, r);
+        return JREF_NULL;
+    }
+    *(uint32_t *)(v->heap.base + r) = (uint32_t)off;
+    b = heap_hdr(&v->heap, r);
+    b->flags = JBLK_WITH_ESIZE(JBLK_INUSE | JBLK_ARRAY | JBLK_SWAP, esize);
+    return r;
+}
+
+static jref vm_alloc_ex(vm *v, size_t bytes, jclass *cls, uint32_t flags,
+                        uint32_t aux, int allow_swap)
 {
     jref r = heap_alloc(&v->heap, bytes, cls, flags, aux);
     if (r == JREF_NULL) {
         heap_gc(&v->heap);
         r = heap_alloc(&v->heap, bytes, cls, flags, aux);
     }
-    if (r != JREF_NULL)
+    /* Only a heap that is already full tries the swap file, so a suite that
+     * fits never touches storage and behaves exactly as before. */
+    if (r == JREF_NULL && allow_swap && swap_active() &&
+        (flags & JBLK_ARRAY) && !(flags & JBLK_REFELEM) &&
+        bytes >= VM_SWAP_MIN && aux)
+        r = alloc_swapped(v, bytes, aux);
+    if (r != JREF_NULL && !(heap_hdr(&v->heap, r)->flags & JBLK_SWAP))
         memset(heap_ptr(&v->heap, r), 0, bytes);   /* JVM: zero-initialized */
+    if (r == JREF_NULL)
+        v->alloc_fail++;        /* the launcher's out-of-heap signal */
     return r;
+}
+
+jref vm_alloc(vm *v, size_t bytes, jclass *cls, uint32_t flags, uint32_t aux)
+{
+    return vm_alloc_ex(v, bytes, cls, flags, aux, 1);
+}
+
+jref vm_alloc_noswap(vm *v, size_t bytes, jclass *cls, uint32_t flags,
+                     uint32_t aux)
+{
+    return vm_alloc_ex(v, bytes, cls, flags, aux, 0);
+}
+
+/*--- array bodies ------------------------------------------------------*/
+
+static uint32_t arr_bytes(const jblk *b)
+{
+    uint32_t esize = JBLK_ESIZE(b) ? JBLK_ESIZE(b) : 1;
+    return b->aux * esize;
+}
+
+int vm_arr_swapped(vm *v, jref arr)
+{
+    jblk *b = heap_hdr(&v->heap, arr);
+    return b && (b->flags & JBLK_SWAP);
+}
+
+long vm_arr_read(vm *v, jref arr, uint32_t off, void *dst, uint32_t n)
+{
+    jblk *b = heap_hdr(&v->heap, arr);
+    long sw;
+
+    if (!b || !(b->flags & JBLK_ARRAY) || off > arr_bytes(b) ||
+        n > arr_bytes(b) - off)
+        return -1;
+    sw = heap_swap_offset(&v->heap, arr);
+    if (sw >= 0)
+        return swap_read(sw + (long)off, dst, (long)n);
+    memcpy(dst, (uint8_t *)heap_ptr(&v->heap, arr) + off, n);
+    return (long)n;
+}
+
+long vm_arr_write(vm *v, jref arr, uint32_t off, const void *src, uint32_t n)
+{
+    jblk *b = heap_hdr(&v->heap, arr);
+    long sw;
+
+    if (!b || !(b->flags & JBLK_ARRAY) || off > arr_bytes(b) ||
+        n > arr_bytes(b) - off)
+        return -1;
+    sw = heap_swap_offset(&v->heap, arr);
+    if (sw >= 0)
+        return swap_write(sw + (long)off, src, (long)n);
+    memcpy((uint8_t *)heap_ptr(&v->heap, arr) + off, src, n);
+    return (long)n;
 }
 
 /* java/lang/Object.<init> when no class library is present; everything
@@ -299,8 +450,6 @@ jref vm_make_string16(vm *v, const uint16_t *chars, int len)
     jclass *s;
     jref arr, obj;
     jslot *f;
-    uint16_t *p;
-    int i;
 
     if (len < 0)
         return JREF_NULL;
@@ -312,9 +461,7 @@ jref vm_make_string16(vm *v, const uint16_t *chars, int len)
     if (arr == JREF_NULL)
         return JREF_NULL;
     v->tmp[0] = arr;                    /* root across the second alloc */
-    p = (uint16_t *)heap_ptr(&v->heap, arr);
-    for (i = 0; i < len; i++)
-        p[i] = chars[i];
+    vm_arr_write(v, arr, 0, chars, (uint32_t)len * 2u);
     obj = vm_alloc(v, (size_t)s->nslots * sizeof(jslot), s, 0, 0);
     v->tmp[0] = JREF_NULL;
     if (obj == JREF_NULL)
@@ -402,6 +549,10 @@ int vm_str_chars(vm *v, jref s, const uint16_t **chars, int *len)
         *len = 0;
         return FX_OK;
     }
+    /* Strings swapped to storage cannot be handed out as a pointer. This only
+     * happens when the heap was already full; callers treat it as failure. */
+    if (heap_swap_offset(&v->heap, f[vslot].r) >= 0)
+        return FX_ERR_NOSPACE;
     *chars = (const uint16_t *)heap_ptr(&v->heap, f[vslot].r);
     return FX_OK;
 }
@@ -463,6 +614,27 @@ jref vm_make_exception(vm *v, jthread *t, const char *cls, const char *msg)
     bool is_ref;
 
     (void)t;
+    /* Remember the memory wall even when the MIDlet catches the error: the
+     * launcher's retry decision is about the heap, not the final message. */
+    if (strcmp(cls, "java/lang/OutOfMemoryError") == 0)
+        v->oom_seen = 1;
+    /* Only the first one, and before the class is loaded: loading it can fail
+     * and clear errbuf, and the throw that starts a cascade is the one a
+     * swallowed failure leaves no other trace of. */
+    if (!v->first_exc[0]) {
+        const char *seg = strrchr(cls, '/');
+
+        snprintf(v->first_exc, sizeof v->first_exc, "%s", seg ? seg + 1 : cls);
+        snprintf(v->first_where, sizeof v->first_where, "%s",
+                 v->where_fresh ? v->where_short : "");
+    }
+    /* A raise with no bytecode site (a native's own vm_throw, or a failure
+     * inside the exception construction itself) keeps the last site for the
+     * report but marks it: printing "at c.a([BIII)V+6" for a raise that never
+     * went through that instruction sends the next reading of the screen to a
+     * method that merely raised something earlier. */
+    v->where_stale = v->where_fresh ? 0 : 1;
+    v->where_fresh = 0;
     cl = vm_load_class(v, cls);
     if (!cl)
         return JREF_NULL;
@@ -524,7 +696,11 @@ void vm_exc_text(vm *v, jthread *t, char *buf, size_t cap)
             }
         }
     }
-    snprintf(buf, cap, "%s%s%s", name, msg[0] ? ": " : "", msg);
+    /* "?" on a location means it is the last bytecode site, not the raise's
+     * own: the throw came from somewhere that records no instruction. */
+    snprintf(buf, cap, "%s%s%s%s%s%s", name, msg[0] ? ": " : "", msg,
+             v->where[0] ? " at " : "", v->where,
+             v->where[0] && v->where_stale ? "?" : "");
     for (i = 0; buf[i]; i++)
         if (buf[i] == '/')
             buf[i] = '.';
@@ -667,17 +843,29 @@ static jref alloc_multi(vm *v, const char *desc, const int32_t *counts,
 
     if (desc[1] == '[') {
         int32_t i;
+        int root = v->nalloc_roots;
+
         arr = vm_alloc(v, (size_t)n * 4, NULL,
                        JBLK_ARRAY | JBLK_REFELEM, (uint32_t)n);
         if (arr == JREF_NULL)
             return JREF_NULL;
+        /* Allocating the children can run the GC, and the parent is not
+         * reachable from Java yet: root it, or it is collected while being
+         * filled (a 6x665 short[][] used to come back with length 0). */
+        if (root >= (int)(sizeof v->alloc_roots / sizeof v->alloc_roots[0]))
+            return JREF_NULL;
+        v->alloc_roots[root] = arr;
+        v->nalloc_roots = root + 1;
         base = heap_ptr(&v->heap, arr);
         for (i = 0; i < n; i++) {
             jref e = alloc_multi(v, desc + 1, counts, depth + 1);
-            if (e == JREF_NULL && n > 0 && counts[depth + 1] != 0)
+            if (e == JREF_NULL && n > 0 && counts[depth + 1] != 0) {
+                v->nalloc_roots = root;
                 return JREF_NULL;
+            }
             ((jref *)base)[i] = e;
         }
+        v->nalloc_roots = root;
         return arr;
     }
 
@@ -703,11 +891,27 @@ int vm_call(vm *v, jthread *t, jclass *cls, const char *method,
     int ret_n = 0, base;
     const char *p;
 
-    if (!m || !m->code) {
+    if (!m) {
         snprintf(v->errbuf, sizeof v->errbuf, "missing method: %.48s.%.48s%.48s",
                  cls->name ? cls->name : "?", method, desc);
         t->error = v->errbuf;
         return FX_ERR_NOTFOUND;
+    }
+    {
+        int lc = class_load_code(decl, m);
+
+        if (lc != FX_OK) {
+            if (lc == FX_ERR_NOSPACE)
+                snprintf(v->errbuf, sizeof v->errbuf,
+                         "out of memory loading method: %.48s.%.48s",
+                         cls->name ? cls->name : "?", method);
+            else
+                snprintf(v->errbuf, sizeof v->errbuf,
+                         "missing method: %.48s.%.48s%.48s",
+                         cls->name ? cls->name : "?", method, desc);
+            t->error = v->errbuf;
+            return FX_ERR_NOTFOUND;
+        }
     }
     if (t->nframes >= VM_MAX_FRAMES ||
         t->ltop + m->max_locals > VM_LOCALS_SLOTS) {
@@ -718,7 +922,7 @@ int vm_call(vm *v, jthread *t, jclass *cls, const char *method,
     nf = &t->frames[t->nframes];
     nf->m = m;
     nf->cls = decl;
-    nf->pc = m->code;
+    nf->pc = 0;                       /* body offset: a method starts at 0 */
     nf->locals = &t->locals[t->ltop];
     nf->sp_base = 0;
     memset(nf->locals, 0, sizeof(jslot) * (size_t)m->max_locals);
@@ -781,6 +985,45 @@ int vm_call_static(vm *v, jthread *t, const char *cls, const char *method,
 
 /*--- the dispatch loop -------------------------------------------------*/
 
+/* Remember where a Java exception was raised: the launcher's error screen has
+ * a line or two, and "NullPointerException: null" alone does not say which
+ * class and method to look at. */
+static void note_where(vm *v, jclass *cls, jmethod *m, uint32_t off)
+{
+    int n;
+
+    if (!v || !cls || !m || !m->name || !m->code)
+        return;
+    /* Class.method(desc)+pc: obfuscated suites reuse method names, so the
+     * descriptor is what tells two overloads apart. */
+    n = snprintf(v->where, sizeof v->where, "%s.%s%s",
+                 cls->name ? cls->name : "?", m->name,
+                 m->desc ? m->desc : "");
+    if (n > 0 && (size_t)n < sizeof v->where)
+        snprintf(v->where + n, sizeof v->where - (size_t)n, "+%d", (int)off);
+    /* The same place without the descriptor: a fault screen has 21 columns and
+     * "c.a([BIII)V+6" leaves no room for the exception's name beside it. */
+    snprintf(v->where_short, sizeof v->where_short, "%s.%s+%d",
+             cls->name ? cls->name : "?", m->name, (int)off);
+    v->where_fresh = 1;
+}
+
+/* Message for a raise that has to be built at runtime (the callee's name and
+ * body size). It cannot live in v->errbuf: vm_make_exception() loads the
+ * exception class, and loading a class clears errbuf. One interpreter runs at
+ * a time, so one buffer is enough; it must outlive the raise because t->error
+ * points at it when the exception object cannot be allocated. */
+static char raise_desc[96];
+
+/* A bounds violation names the index and the array's length: on the calculator
+ * that line is the only evidence of what the MIDlet actually did, and
+ * "index" alone cannot separate a game bug from a short array we built. */
+#define THROW_AIOOBE(ix_, len_) do {                                    \
+        snprintf(raise_desc, sizeof raise_desc, "index %d, length %u",   \
+                 (int)(ix_), (unsigned)(len_));                         \
+        THROW("java/lang/ArrayIndexOutOfBoundsException", raise_desc);  \
+    } while (0)
+
 static int run(vm *v, jthread *t, int base_depth, jslot *ret_out,
                int *ret_n)
 {
@@ -788,9 +1031,11 @@ static int run(vm *v, jthread *t, int base_depth, jslot *ret_out,
     jframe *fr = &t->frames[t->nframes - 1];
     jmethod *m = fr->m;
     jclass *cls = fr->cls;
-    const uint8_t *code = m->code;
-    const uint8_t *pc = fr->pc;
-    const uint8_t *ipc = pc;      /* start of the current instruction */
+    const uint8_t *code = m->code;   /* body bytes as loaded (one window) */
+    uint32_t win_off = m->code_win;  /* body offset of code[0] */
+    uint32_t win_len = CODE_WIN_LEN(m);
+    uint32_t pc = fr->pc;            /* body offset of the next opcode */
+    uint32_t ipc = pc;               /* body offset of this instruction */
     jslot *stack = t->stack;
     uint8_t *ttypes = t->ttypes;
     jslot *locals = fr->locals;
@@ -801,20 +1046,37 @@ static int run(vm *v, jthread *t, int base_depth, jslot *ret_out,
 /* Raise a catchable Java exception; falls back to FAULT when the class
  * library is absent or the heap cannot hold the exception object. */
 #define THROW(clsname, msgstr) do { \
+        note_where(v, cls, m, ipc); \
         t->exception = vm_make_exception(v, t, (clsname), (msgstr)); \
         if (t->exception == JREF_NULL) FAULT(msgstr); \
         goto do_throw; \
     } while (0)
 #define RELOAD() do { \
         fr = &t->frames[t->nframes - 1]; m = fr->m; cls = fr->cls; \
-        code = m->code; pc = fr->pc; locals = fr->locals; \
+        code = m->code; win_off = m->code_win; win_len = CODE_WIN_LEN(m); \
+        pc = fr->pc; locals = fr->locals; \
         ltypes = &t->ltypes[fr->locals - t->locals]; sp = fr->sp_base; \
     } while (0)
-#define U1() (*pc++)
-#define U2() (pc += 2, rd_u2(pc - 2))
-#define S1() ((int8_t)*pc++)
-#define S2() (pc += 2, (int16_t)rd_u2(pc - 2))
-#define S4() (pc += 4, rd_s4(pc - 4))
+/* Make body offset `o` starting the next instruction readable at code[0],
+ * with room for the longest instruction and its operands (8 bytes: `wide iinc`
+ * is 6). A body resident whole always ends with the body, and a window is
+ * positioned to end with it, so only a window cut out of the middle of a body
+ * needs the lookahead. */
+#define PAGE(o) do { \
+        uint32_t _o = (uint32_t)(o); \
+        if (_o - win_off >= win_len || \
+            (win_off + win_len < m->code_len && _o - win_off + 8 > win_len)) { \
+            if (class_code_seek(cls, m, _o) != FX_OK) \
+                FAULT("method code unreadable"); \
+            code = m->code; win_off = m->code_win; \
+            win_len = CODE_WIN_LEN(m); \
+        } \
+    } while (0)
+#define U1() (code[pc++ - win_off])
+#define U2() (pc += 2, rd_u2(code + pc - 2 - win_off))
+#define S1() ((int8_t)code[pc++ - win_off])
+#define S2() (pc += 2, (int16_t)rd_u2(code + pc - 2 - win_off))
+#define S4() (pc += 4, rd_s4(code + pc - 4 - win_off))
 #define PUSH(x) do { \
         if (sp >= VM_STACK_SLOTS) FAULT("StackOverflowError"); \
         stack[sp].i = (x); ttypes[sp] = 0; sp++; \
@@ -846,8 +1108,10 @@ static int run(vm *v, jthread *t, int base_depth, jslot *ret_out,
             jclass *_cd = _c; \
             _c->initialized = true; \
             _ci = class_find_method_decl(_c, "<clinit>", "()V", &_cd); \
-            if (_ci && _ci->code) { \
+            if (_ci && (_ci->code || _ci->code_len)) { \
                 jframe *_nf; \
+                if (!_ci->code && class_load_code(_cd, _ci) != FX_OK) \
+                    THROW("java/lang/OutOfMemoryError", "class init"); \
                 if (t->nframes >= VM_MAX_FRAMES || \
                     t->ltop + _ci->max_locals > VM_LOCALS_SLOTS) \
                     THROW("java/lang/StackOverflowError", "class init"); \
@@ -855,7 +1119,7 @@ static int run(vm *v, jthread *t, int base_depth, jslot *ret_out,
                 /* Re-execute this instruction after <clinit>: the resume \
                  * point is the instruction start, not past its operands. */ \
                 fr->pc = ipc; \
-                _nf->m = _ci; _nf->cls = _cd; _nf->pc = _ci->code; \
+                _nf->m = _ci; _nf->cls = _cd; _nf->pc = 0; \
                 _nf->caller_ipc = ipc; \
                 _nf->locals = &t->locals[t->ltop]; _nf->sp_base = sp; \
                 memset(_nf->locals, 0, sizeof(jslot) * (size_t)_ci->max_locals); \
@@ -871,6 +1135,7 @@ static int run(vm *v, jthread *t, int base_depth, jslot *ret_out,
         uint8_t op;
 
 dispatch:
+        PAGE(pc);
         ipc = pc;
         op = U1();
 
@@ -967,27 +1232,63 @@ dispatch:
             int32_t ix;
             jref arr;
             jblk *b;
-            uint8_t *base;
             ix = stack[--sp].i;
             arr = stack[--sp].r;
             if (arr == JREF_NULL) THROW("java/lang/NullPointerException", "null");
             b = heap_hdr(hp, arr);
             if (ix < 0 || (uint32_t)ix >= b->aux)
-                THROW("java/lang/ArrayIndexOutOfBoundsException", "index");
-            base = (uint8_t *)heap_ptr(hp, arr);
+                THROW_AIOOBE(ix, b->aux);
+            /* One accessor for both cases: an array body may be in RAM or in
+             * the session swap file. */
             switch (op) {
-            case 0x2e: PUSH(((int32_t *)base)[ix]); break;           /* iaload */
-            case 0x2f:                                               /* laload */
-                PUSH_W(((int32_t *)base)[ix * 2], ((int32_t *)base)[ix * 2 + 1]);
+            case 0x2e: {                                             /* iaload */
+                int32_t x;
+                vm_arr_read(v, arr, (uint32_t)ix * 4u, &x, 4);
+                PUSH(x);
                 break;
-            case 0x30: PUSH_F(((float *)base)[ix]); break;           /* faload */
-            case 0x31:                                               /* daload */
-                PUSH_D(((double *)base)[ix]);
+            }
+            case 0x2f: {                                             /* laload */
+                int32_t w[2];
+                vm_arr_read(v, arr, (uint32_t)ix * 8u, w, 8);
+                PUSH_W(w[0], w[1]);
                 break;
-            case 0x32: PUSH_R(((jref *)base)[ix]); break;            /* aaload */
-            case 0x33: PUSH((int32_t)((int8_t *)base)[ix]); break;   /* baload */
-            case 0x34: PUSH((int32_t)((uint16_t *)base)[ix]); break; /* caload */
-            case 0x35: PUSH((int32_t)((int16_t *)base)[ix]); break;  /* saload */
+            }
+            case 0x30: {                                             /* faload */
+                float x;
+                vm_arr_read(v, arr, (uint32_t)ix * 4u, &x, 4);
+                PUSH_F(x);
+                break;
+            }
+            case 0x31: {                                             /* daload */
+                jslot w[2];
+                vm_arr_read(v, arr, (uint32_t)ix * 8u, w, 8);
+                PUSH_D(jslot_get_double(w));
+                break;
+            }
+            case 0x32: {                                             /* aaload */
+                jref x;
+                vm_arr_read(v, arr, (uint32_t)ix * 4u, &x, 4);
+                PUSH_R(x);
+                break;
+            }
+            case 0x33: {                                             /* baload */
+                int8_t x;
+                vm_arr_read(v, arr, (uint32_t)ix, &x, 1);
+                PUSH((int32_t)x);
+                break;
+            }
+            case 0x34: {                                             /* caload */
+                uint16_t x;
+                vm_arr_read(v, arr, (uint32_t)ix * 2u, &x, 2);
+                PUSH((int32_t)x);
+                break;
+            }
+            case 0x35: {                                             /* saload */
+                int16_t x;
+                vm_arr_read(v, arr, (uint32_t)ix * 2u, &x, 2);
+                PUSH((int32_t)x);
+                break;
+            }
             }
             break;
         }
@@ -1047,7 +1348,6 @@ dispatch:
         case 0x54: case 0x55: case 0x56: {
             jref arr;
             jblk *b;
-            uint8_t *base;
             int32_t ix;
             if (op == 0x50 || op == 0x52) {              /* lastore, dastore */
                 int64_t val64;
@@ -1064,12 +1364,15 @@ dispatch:
                 if (arr == JREF_NULL) THROW("java/lang/NullPointerException", "null");
                 b = heap_hdr(hp, arr);
                 if (ix < 0 || (uint32_t)ix >= b->aux)
-                    THROW("java/lang/ArrayIndexOutOfBoundsException", "index");
-                base = (uint8_t *)heap_ptr(hp, arr);
-                if (op == 0x50)
-                    jslot_set_long((jslot *)(void *)(base + (size_t)ix * 8), val64);
-                else
-                    jslot_set_double((jslot *)(void *)(base + (size_t)ix * 8), vald);
+                    THROW_AIOOBE(ix, b->aux);
+                {
+                    jslot w[2];
+                    if (op == 0x50)
+                        jslot_set_long(w, val64);
+                    else
+                        jslot_set_double(w, vald);
+                    vm_arr_write(v, arr, (uint32_t)ix * 8u, w, 8);
+                }
                 break;
             }
             {
@@ -1079,15 +1382,38 @@ dispatch:
                 if (arr == JREF_NULL) THROW("java/lang/NullPointerException", "null");
                 b = heap_hdr(hp, arr);
                 if (ix < 0 || (uint32_t)ix >= b->aux)
-                    THROW("java/lang/ArrayIndexOutOfBoundsException", "index");
-                base = (uint8_t *)heap_ptr(hp, arr);
+                    THROW_AIOOBE(ix, b->aux);
                 switch (op) {
-                case 0x4f: ((int32_t *)base)[ix] = val.i; break;    /* iastore */
-                case 0x51: ((float *)base)[ix] = val.f; break;      /* fastore */
-                case 0x53: ((jref *)base)[ix] = val.r; break;       /* aastore */
-                case 0x54: ((int8_t *)base)[ix] = (int8_t)val.i; break;  /* bastore */
-                case 0x55: ((uint16_t *)base)[ix] = (uint16_t)val.i; break; /* castore */
-                case 0x56: ((int16_t *)base)[ix] = (int16_t)val.i; break;  /* sastore */
+                case 0x4f: {                                        /* iastore */
+                    int32_t x = val.i;
+                    vm_arr_write(v, arr, (uint32_t)ix * 4u, &x, 4);
+                    break;
+                }
+                case 0x51: {                                        /* fastore */
+                    float x = val.f;
+                    vm_arr_write(v, arr, (uint32_t)ix * 4u, &x, 4);
+                    break;
+                }
+                case 0x53: {                                        /* aastore */
+                    jref x = val.r;
+                    vm_arr_write(v, arr, (uint32_t)ix * 4u, &x, 4);
+                    break;
+                }
+                case 0x54: {                                        /* bastore */
+                    int8_t x = (int8_t)val.i;
+                    vm_arr_write(v, arr, (uint32_t)ix, &x, 1);
+                    break;
+                }
+                case 0x55: {                                        /* castore */
+                    uint16_t x = (uint16_t)val.i;
+                    vm_arr_write(v, arr, (uint32_t)ix * 2u, &x, 2);
+                    break;
+                }
+                case 0x56: {                                        /* sastore */
+                    int16_t x = (int16_t)val.i;
+                    vm_arr_write(v, arr, (uint32_t)ix * 2u, &x, 2);
+                    break;
+                }
                 }
             }
             break;
@@ -1430,52 +1756,62 @@ dispatch:
         }
         case 0xa8: {                                       /* jsr */
             int32_t off = S2();
-            PUSH((int32_t)(pc - code));
+            PUSH((int32_t)pc);
             pc += off - 3;
             break;
         }
         case 0xc9: {                                       /* jsr_w */
             int32_t off = S4();
-            PUSH((int32_t)(pc - code));
+            PUSH((int32_t)pc);
             pc += off - 5;
             break;
         }
         case 0xa9: {                                       /* ret */
             uint32_t ix = U1();
             CHK_LOCAL(ix);
-            pc = code + locals[ix].i;
+            pc = (uint32_t)locals[ix].i;
             break;
         }
         case 0xaa: {                                       /* tableswitch */
-            const uint8_t *ins = pc - 1;
+            uint32_t ins = pc - 1;        /* body offset of the opcode */
             int32_t def, low, high, key;
-            pc += (4 - (((int)(ins - code) + 1) & 3)) & 3;
-            def = S4(); low = S4(); high = S4();
+            pc += (4 - (((int)ins + 1) & 3)) & 3;
+            PAGE(pc);
+            def = S4();
+            PAGE(pc);              /* low and high are 8 bytes */
+            low = S4();
+            high = S4();
             key = stack[--sp].i;
-            if (key < low || key > high)
-                pc = ins + def;
-            else {
-                pc += (size_t)(key - low) * 4;
-                pc = ins + S4();
+            if (key < low || key > high) {
+                pc = ins + (uint32_t)def;
+            } else {
+                pc += (uint32_t)(key - low) * 4;
+                PAGE(pc);          /* a long table can span windows */
+                pc = ins + (uint32_t)S4();
             }
             break;
         }
         case 0xab: {                                       /* lookupswitch */
-            const uint8_t *ins = pc - 1;
+            uint32_t ins = pc - 1;        /* body offset of the opcode */
             int32_t def, npairs, key, i;
-            pc += (4 - (((int)(ins - code) + 1) & 3)) & 3;
-            def = S4(); npairs = S4();
+            pc += (4 - (((int)ins + 1) & 3)) & 3;
+            PAGE(pc);
+            def = S4();
+            PAGE(pc);
+            npairs = S4();
             key = stack[--sp].i;
             for (i = 0; i < npairs; i++) {
-                int32_t match = S4();
-                int32_t off = S4();
+                int32_t match, off;
+                PAGE(pc);
+                match = S4();
+                off = S4();
                 if (match == key) {
-                    pc = ins + off;
+                    pc = ins + (uint32_t)off;
                     break;
                 }
             }
             if (i == npairs)
-                pc = ins + def;
+                pc = ins + (uint32_t)def;
             break;
         }
 
@@ -1491,6 +1827,7 @@ dispatch:
                 rv[1] = stack[sp - 1];
             /* results replace the popped args at the callee's stack base */
             res_base = fr->sp_base;
+            class_put_code(cls, m);
             t->ltop -= m->max_locals;
             t->nframes--;
             if (t->nframes == base_depth) {
@@ -1632,13 +1969,17 @@ dispatch:
             tdecl = tc;
             tm = class_find_method_decl(tc, mn, md, &tdecl);
             n = desc_arg_slots(md, op == 0xb8);
-            if (!tm || !tm->code) {
+            /* No Code attribute at all means a native (or abstract) method;
+             * a streamed method has one, just not loaded yet. */
+            if (!tm || (!tm->code && tm->code_len == 0)) {
                 jslot r[2];
                 const char *rt;
                 int nr;
                 r[0].i = 0;
                 r[1].i = 0;
                 nr = run_native(v, t, tc, mn, md, &stack[sp - (int)n], r);
+                if (nr == FX_ERR_ABORT)
+                    FAULT(t->error ? t->error : "MIDlet stopped");
                 if (nr == FX_ERR_JAVA)
                     goto do_throw;          /* native raised an exception */
                 if (nr != FX_OK) {
@@ -1659,6 +2000,36 @@ dispatch:
                 }
                 break;
             }
+            {
+                int lc = class_load_code(tdecl, tm);
+
+                if (lc == FX_ERR_NOSPACE) {
+                    /* Bodies are read from storage, so an idle one can always
+                     * be brought back: release the ones no frame is running
+                     * (a big body is often one hole short) and retry once. */
+                    int i;
+
+                    for (i = 0; i < v->nclasses; i++)
+                        class_drop_idle_code(v->classes[i]);
+                    lc = class_load_code(tdecl, tm);
+                }
+                if (lc != FX_OK) {
+                    /* Name the callee and its body size: the raise site below
+                     * is the caller, and "method code" alone does not say
+                     * whether the block was denied by exhaustion or by a
+                     * hole too small for one big obfuscated body. */
+                    snprintf(raise_desc, sizeof raise_desc,
+                             "method code %.20s.%.20s%.20s %u",
+                             tdecl->name ? tdecl->name : "?", tm->name,
+                             tm->desc ? tm->desc : "",
+                             (unsigned)tm->code_len);
+                    if (lc == FX_ERR_NOSPACE)
+                        THROW("java/lang/OutOfMemoryError", raise_desc);
+                    /* A method whose body cannot be read is not an OOM and
+                     * the MIDlet cannot recover from it: report and stop. */
+                    FAULT(raise_desc);
+                }
+            }
             if (sp < (int)n) FAULT("verify: stack underflow");
             if (t->nframes >= VM_MAX_FRAMES ||
                 t->ltop + tm->max_locals > VM_LOCALS_SLOTS)
@@ -1667,7 +2038,7 @@ dispatch:
             nf = &t->frames[t->nframes];
             nf->m = tm;
             nf->cls = tdecl;
-            nf->pc = tm->code;
+            nf->pc = 0;
             nf->caller_ipc = ipc;             /* for exception unwind match */
             nf->locals = &t->locals[t->ltop];
             nf->sp_base = sp - (int)n;
@@ -1817,7 +2188,7 @@ dispatch:
                            locals[ix].i = stack[--sp].i;
                            ltypes[ix] = 0; ltypes[ix + 1] = 2; break;
                 case 0x3a: locals[ix].r = stack[--sp].r; ltypes[ix] = 1; break;
-                case 0xa9: pc = code + locals[ix].i; break;
+                case 0xa9: pc = (uint32_t)locals[ix].i; break;
                 default: FAULT("bad wide opcode");
                 }
             }
@@ -1836,17 +2207,17 @@ dispatch:
      * the popped frame's caller_ipc (the invoke instruction). */
 do_throw: {
         jref exc = t->exception;
-        const uint8_t *at = ipc;
+        uint32_t at = ipc;
         if (exc == JREF_NULL)
             FAULT("athrow with no exception");
         for (;;) {
-            int h = find_handler(v, cls, m, (uint32_t)(at - code), exc);
+            int h = find_handler(v, cls, m, at, exc);
             if (h >= 0) {
                 sp = fr->sp_base;             /* handler starts with exc only */
                 stack[sp].r = exc;
                 ttypes[sp] = 1;
                 sp++;
-                pc = code + h;
+                pc = (uint32_t)h;
                 goto dispatch;
             }
             if (t->nframes == base_depth + 1) {
@@ -1858,6 +2229,7 @@ do_throw: {
                 return FX_ERR_JAVA;
             }
             at = fr->caller_ipc;              /* invoke site in the caller */
+            class_put_code(cls, m);
             t->ltop -= m->max_locals;
             t->nframes--;
             RELOAD();

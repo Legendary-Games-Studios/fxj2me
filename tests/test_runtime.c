@@ -190,6 +190,56 @@ int main(int argc, char **argv)
               "uncaught implicit NPE returns FX_ERR_JAVA");
     }
 
+    /* A MIDlet can catch an OutOfMemoryError and fail later for a different
+     * reason (Asphalt's font loader OOMs, is swallowed, and the next text
+     * draw NPEs on the table it never built). The launcher retries with a
+     * bigger heap only when it knows an OOM happened, so the VM records every
+     * raise, not just the one that ends the run. */
+    check(V.oom_seen == 0, "ordinary exceptions do not set oom_seen");
+    vm_throw(&V, &T, "java/lang/OutOfMemoryError", "test");
+    check(V.oom_seen == 1, "an OutOfMemoryError raise sets oom_seen");
+
+    /* The screen can only show the exception that ended the run, and that one
+     * is usually the consequence: a suite that swallows a failure and then
+     * NPEs on what it left null hides the cause. The first raise is kept for
+     * the fault screen, and later raises must not replace it. */
+    {
+        char first[sizeof V.first_exc];
+
+        check(V.first_exc[0] != 0, "a raise records the first exception");
+        snprintf(first, sizeof first, "%s", V.first_exc);
+        vm_throw(&V, &T, "java/lang/IllegalStateException", "second");
+        check(strcmp(V.first_exc, first) == 0,
+              "later raises do not replace the first exception");
+        check(strcmp(V.first_exc, "IllegalStateException") != 0,
+              "the recorded first exception is the earliest one");
+    }
+
+    /* A raise that never went through a bytecode instruction (a native's own
+     * vm_throw) has no site of its own. The report keeps the last one but
+     * marks it, so a fault line cannot name an instruction that never ran. */
+    {
+        char buf[128];
+
+        vm_throw(&V, &T, "java/lang/NullPointerException", "null");
+        vm_exc_text(&V, &T, buf, sizeof buf);
+        check(!strstr(buf, " at ") || strchr(buf, '?') != NULL,
+              "a raise with no bytecode site marks the location it reuses");
+        check(V.where_stale == 1, "a native raise leaves the site marked");
+    }
+
+    /* The stronger signal: the heap came back empty. A suite that turns a
+     * failed allocation into a null field and later NPEs on it never raises
+     * the error, so the launcher cannot rely on the exception class alone. */
+    {
+        unsigned before = V.alloc_fail;
+
+        check(vm_alloc(&V, 4u * 1024u * 1024u, NULL, 0, 0) == JREF_NULL,
+              "an allocation larger than the heap fails");
+        check(V.alloc_fail == before + 1,
+              "a failed allocation is counted in alloc_fail");
+    }
+
     if (failures) {
         printf("test_runtime: %d failures\n", failures);
         return 1;
