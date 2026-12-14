@@ -217,6 +217,24 @@ def make_classes(outdir: str):
     return True
 
 
+def png_gray(outdir: str, w: int, h: int, rows) -> bytes:
+    """A one-IDAT non-interlaced 8-bit grayscale PNG written by hand, so the
+    fixture needs no image library. `rows` is a list of `w` byte strings."""
+    import binascii
+
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+    def chunk(tag: bytes, body: bytes) -> bytes:
+        return (struct.pack(">I", len(body)) + tag + body +
+                struct.pack(">I", binascii.crc32(tag + body) & 0xFFFFFFFF))
+    data = (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 9)) +
+            chunk(b"IEND", b""))
+    with open(os.path.join(outdir, "sprite.png"), "wb") as f:
+        f.write(data)
+    return data
+
+
 def make_hello(outdir: str, bootjar: str):
     """Compile HelloMidlet against the boot class library into hello.jar."""
     if not bootjar or not os.path.exists(bootjar):
@@ -245,9 +263,16 @@ def make_hello(outdir: str, bootjar: str):
         "MicroEdition-Configuration: CLDC-1.1",
         "MicroEdition-Profile: MIDP-2.0",
     )) + "\r\n").encode("ascii")
+    # The sprite the MIDlet decodes: black top row, white below, like the
+    # offscreen image the test already draws. The test asserts its pixels, so
+    # both the arena path and the forced Java-heap fallback must decode it.
+    sprite = png_gray(outdir, 8, 8, [[0] * 8] + [[255] * 8] * 7)
+
     jar_path = os.path.join(outdir, "hello.jar")
     with zipfile.ZipFile(jar_path, "w") as z:
         z.writestr(zipfile.ZipInfo("META-INF/MANIFEST.MF"), manifest,
+                   compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr(zipfile.ZipInfo("sprite.png"), sprite,
                    compress_type=zipfile.ZIP_DEFLATED)
         for name in sorted(os.listdir(hdir)):
             if name.startswith("HelloMidlet") and name.endswith(".class"):

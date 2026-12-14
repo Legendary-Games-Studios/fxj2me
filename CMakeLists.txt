@@ -156,6 +156,12 @@ if(Python3_FOUND)
              ${BOOTDIR}/boot.jar ${FIXDIR}/test.jar)
     add_test(NAME midp COMMAND test_midp
              ${BOOTDIR}/boot.jar ${FIXDIR}/hello.jar)
+    # Same lifecycle with the PNG decoder's arena allocation forced to fail:
+    # the Java-heap fallback must decode the sprite identically.
+    add_test(NAME midpheap COMMAND test_midp
+             ${BOOTDIR}/boot.jar ${FIXDIR}/hello.jar)
+    set_tests_properties(midpheap PROPERTIES
+                         ENVIRONMENT "FJ2ME_PNG_NO_ARENA=1")
     add_test(NAME nokia COMMAND test_nokia
              ${BOOTDIR}/boot.jar ${FIXDIR}/nokia.jar)
     add_test(NAME koala COMMAND test_koala
@@ -163,6 +169,6 @@ if(Python3_FOUND)
              ${CMAKE_SOURCE_DIR}/tests/thirdparty/KoalaMines.jar)
     add_test(NAME yield COMMAND test_yield
              ${BOOTDIR}/boot.jar ${FIXDIR}/yield.jar)
-    set_tests_properties(runtime midp koala nokia yield
+    set_tests_properties(runtime midp midpheap koala nokia yield
                          PROPERTIES SKIP_RETURN_CODE 77)
 endif()

@@ -17,6 +17,11 @@
 
 /*--- launcher state ----------------------------------------------------*/
 
+/* Test hook: make png_decode()'s arena allocation fail so the Java-heap
+ * fallback runs. A host has megabytes of malloc and never takes that path on
+ * its own; the device takes it whenever its arena is full. See midp.h. */
+int midp_png_force_heap = 0;
+
 static struct {
     vm *v;
     jthread *t;
@@ -217,7 +222,9 @@ static const uint8_t png_bayer[4][4] = {
  * core arena cannot place that buffer it is taken from the Java heap instead
  * (a MIDlet's own arrays live there, and it held 9 KB free at that moment).
  * The fast path is unchanged: a decode whose malloc() succeeds never touches
- * the VM heap, so a suite that already fits its arena decodes as before. */
+ * the VM heap, so a suite that already fits its arena decodes as before.
+ * tests/test_midp.c runs the whole lifecycle twice, once with this forced
+ * (midp_png_force_heap), so the fallback is covered on a host too. */
 static int png_decode(vm *v, const uint8_t *d, size_t len,
                       uint8_t **out, int *ow, int *oh)
 {
@@ -312,7 +319,7 @@ static int png_decode(vm *v, const uint8_t *d, size_t len,
     if ((idat[0] & 0x0f) != 8 ||
         (((uint32_t)idat[0] << 8) | idat[1]) % 31 != 0)
         goto done;
-    raw = malloc(raw_need);
+    raw = midp_png_force_heap ? NULL : malloc(raw_need);
     if (!raw) {
         /* The arena has no run that big: borrow the Java heap, which has the
          * array-sized room the arena no longer does. */

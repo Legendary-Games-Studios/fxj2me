@@ -73,4 +73,9 @@ void midp_stop(void);
 /* Text of the last uncaught exception / startup failure ("" if none). */
 const char *midp_error(void);
 
+/* Test hook: when nonzero, png_decode() skips its arena allocation and takes
+ * the Java-heap fallback, the path this machine takes when the arena is full.
+ * Zero on the device, where a real full arena triggers it on its own. */
+extern int midp_png_force_heap;
+
 #endif /* FXJ2ME_MIDP_H */

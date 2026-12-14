@@ -212,6 +212,14 @@ anyway. A refusal from *both* pools is reported as `OutOfMemoryError` rather
 than "unsupported PNG", because it is memory and the launcher's retry ladder
 is what can answer it.
 
+The fallback is covered on the host too, because a machine with megabytes of
+`malloc` never reaches it by itself. `midp_png_force_heap` makes the arena
+allocation fail, and ctest runs the whole MIDlet lifecycle twice — `midp` and
+`midpheap` — asserting the same pixels both times. The fixture's
+`/sprite.png` (8x8 gray, one IDAT) decodes identically through either pool, so
+a change that breaks the fallback fails the suite instead of waiting for a
+half-glyph fault screen on the calculator.
+
 GC roots for multi-step allocations (measured on Asphalt, 94 KB): the level
 loader builds `new short[6][665]` and the last row only fits after a
 collection. Until `multianewarray` returns the array is not reachable from
@@ -884,11 +892,13 @@ key mapping, heap multiplier.
 
 ### Runtime status and known limits
 
-- **Host-verified**: 8 ctest suites, incl. `runtime` (strings, interning,
+- **Host-verified**: 18 ctest suites, incl. `runtime` (strings, interning,
   implicit + explicit exceptions, uncaught reporting), `midp` (a full
   HelloMidlet lifecycle with per-primitive pixel assertions: shapes, arcs,
-  triangles, text, images, transforms, RGB, translate/clip, keys, `callSerially`,
-  destroy) and `koala` (KoalaMines 1.1, a real 2006 MIDP-1.0 game: launch,
+  triangles, text, images, PNG decode, transforms, RGB, translate/clip, keys,
+  `callSerially`, destroy), `midpheap` (the same lifecycle with the PNG
+  decoder's arena allocation forced to fail, so its Java-heap fallback is
+  covered) and `koala` (KoalaMines 1.1, a real 2006 MIDP-1.0 game: launch,
   game keys, the options `Form` with `TextField` editing, modal `Alert`s).
 - **On device**: the add-in builds and the `.g1a` verifies (`fxgxa -d`); the
   Run screen boots real jars (manifest → `MIDlet-1`).

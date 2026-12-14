@@ -3,6 +3,10 @@
  * asserts rendered pixels, key delivery, callSerially and destruction.
  *
  * usage: test_midp <boot.jar> <hello.jar>
+ *
+ * FJ2ME_PNG_NO_ARENA=1 makes the PNG decoder skip its arena allocation, so
+ * the same lifecycle covers the Java-heap fallback it takes on a device whose
+ * arena is full (ctest runs this suite both ways).
  */
 #include "classfile.h"
 #include "manifest.h"
@@ -103,6 +107,9 @@ int main(int argc, char **argv)
     midlet_info info;
     const uint8_t *f;
 
+    if (getenv("FJ2ME_PNG_NO_ARENA"))
+        midp_png_force_heap = 1;
+
     boot_blob = read_file(boot_path, &boot_len);
     app_blob = read_file(app_path, &app_len);
     if (!boot_blob || !app_blob) {
@@ -171,6 +178,8 @@ int main(int argc, char **argv)
         check(px(f, 0, 51) == 0 && px(f, 1, 51) == 1, "drawRGB row 1");
         check(px(f, 66, 57) == 1, "clip keeps pixels inside");
         check(px(f, 61, 57) == 0, "clip cuts pixels outside");
+        check(px(f, 4, 20) == 1, "PNG sprite top row");
+        check(px(f, 4, 22) == 0, "PNG sprite body white");
     }
     check(get_si("rgbFirst", "I") == (int32_t)0xff000000, "getRGB black");
     check(get_si("rgbSecond", "I") == (int32_t)0xffffffff, "getRGB white");

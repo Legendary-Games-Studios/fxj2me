@@ -14,6 +14,7 @@
  *   (31,31)    black   fillRect after translate(30,0)
  *   (0,50) black (1,50) white (0,51) white (1,51) black   drawRGB 2x2
  *   (66,57)    black   clipped fillRect, (61,57) white (outside clip)
+ *   (4,20)     black   PNG decode of /sprite.png, (4,22) white
  */
 import javax.microedition.midlet.MIDlet;
 import javax.microedition.lcdui.Canvas;
@@ -52,6 +53,27 @@ public class HelloMidlet extends MIDlet {
 
     protected void pauseApp() { }
 
+    /* Decode /sprite.png the way a MIDlet does: read the resource, then hand
+     * the bytes to Image.createImage. The test runs this with the decoder's
+     * C arena available and again with that allocation forced to fail, so the
+     * decoder's Java-heap fallback is covered too. */
+    static Image loadSprite() {
+        java.io.InputStream in =
+            owner.getClass().getResourceAsStream("/sprite.png");
+        if (in == null)
+            return null;
+        try {
+            byte[] buf = new byte[128];
+            int n = 0, r;
+            while (n < buf.length && (r = in.read(buf, n, buf.length - n)) > 0)
+                n += r;
+            in.close();
+            return Image.createImage(buf, 0, n);
+        } catch (java.io.IOException e) {
+            return null;
+        }
+    }
+
     protected void destroyApp(boolean unconditional) {
         destroyed = true;
     }
@@ -79,6 +101,11 @@ public class HelloMidlet extends MIDlet {
             g.drawRect(0, 0, 128, 64);
             g.drawString("Hello", 64, 10, Graphics.HCENTER | Graphics.TOP);
             g.fillRect(20, 40, 10 + count * 8, 5);
+
+            /* a PNG from the jar: black top row, white below */
+            Image sprite = loadSprite();
+            if (sprite != null)
+                g.drawImage(sprite, 4, 20, Graphics.TOP | Graphics.LEFT);
 
             /* offscreen image: black top row, white below */
             ig.setColor(0x000000);
